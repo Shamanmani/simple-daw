@@ -1,0 +1,117 @@
+#pragma once
+#include "Common.h"
+#include "Model.h"
+
+class Engine : public AudioIODeviceCallback,
+               public ChangeBroadcaster
+{
+public:
+    static constexpr int kMaxChunk = 2048;
+
+    Engine();
+    ~Engine() override;
+
+    // ---- project data (writes must hold 'lock'; the message thread may read freely) ----
+    CriticalSection lock;
+    std::vector<std::unique_ptr<Track>> tracks;
+    std::atomic<double> bpm { 120.0 };
+    std::atomic<float> masterGain { 0.9f };
+    std::atomic<float> masterMeter { 0.0f };
+    int nextId() { return ++idCounter; }
+
+    // ---- transport ----
+    std::atomic<bool> playing { false };
+    std::atomic<bool> recording { false };
+    std::atomic<bool> metronomeOn { true };
+    std::atomic<bool> countInOn { true };
+    std::atomic<double> positionBeats { 0.0 };
+    std::atomic<double> recStartBeat { 0.0 };
+
+    void play();
+    void stop();
+    bool startRecording (String& error);
+    void setPosition (double beats);
+    void pollMidiRecording();                // call regularly from the message thread
+    void auditionNote (int trackId, int pitch, bool on);
+
+    // ---- audio / MIDI devices ----
+    AudioDeviceManager deviceManager;
+    String initAudio (const XmlElement* savedState);
+    void pollMidiDevices();                  // enables newly plugged-in MIDI inputs
+    double getSampleRate() const { return sampleRate; }
+
+    // ---- plug-ins ----
+    AudioPluginFormatManager formatManager;
+    KnownPluginList knownPlugins;
+    std::function<void (AudioProcessor*)> onPluginWillBeDestroyed;
+
+    void loadPluginAsync (const PluginDescription& desc,
+                          std::function<void (std::unique_ptr<AudioPluginInstance>, const String&)> done);
+    void setInstrument (int trackId, std::unique_ptr<AudioPluginInstance> plugin, const PluginDescription& desc);
+    void addEffect (int trackId, std::unique_ptr<AudioPluginInstance> plugin, const PluginDescription& desc);
+    void removeInstrument (int trackId);
+    void removeEffect (int trackId, int index);
+
+    // ---- tracks ----
+    Track* addTrack (Track::Type type);
+    void removeTrack (int trackId);
+    Track* findTrack (int trackId) const;
+    double getProjectEndBeat() const;
+    void resolveInput (const Track& t, int numInputs, int& firstChannel, int& numChannels) const;
+    static StringArray getInputChoiceNames (int numInputs);
+
+    // ---- project files / export ----
+    bool saveProject (const File& file, String& error);
+    bool loadProject (const File& file, String& warnings);
+    void clearProject();
+    bool renderMixdown (const File& file, String& message, const std::function<bool (float)>& progress);
+
+    // ---- AudioIODeviceCallback ----
+    void audioDeviceIOCallbackWithContext (const float* const* inputChannelData, int numInputChannels,
+                                           float* const* outputChannelData, int numOutputChannels,
+                                           int numSamples, const AudioIODeviceCallbackContext& context) override;
+    void audioDeviceAboutToStart (AudioIODevice* device) override;
+    void audioDeviceStopped() override {}
+
+private:
+    struct RecEvent { double beat = 0; bool on = false; int pitch = 0; int velocity = 0; };
+
+    void processChunk (const float* const* in, int numIn, int n, bool live, bool withClick);
+    void gatherMidiFromClips (const Track& t, double startBeat, double endBeat, double bps, int n, MidiBuffer& out);
+    void mixAudioClips (const Track& t, double startBeat, double bps, int n);
+    void addClick (float* l, float* r, double startBeat, double bps, int n);
+    void ensureTrackBuffer (Track& t);
+    void finishRecording();
+    void resetClick (double beat);
+    static void configurePlugin (AudioPluginInstance& p, double sr);
+    void destroyPlugin (std::unique_ptr<AudioPluginInstance> p);
+
+    int idCounter = 0;
+    double playStartBeat = 0.0;
+    double sampleRate = 44100.0;
+
+    MidiMessageCollector midiCollector, auditionCollector;
+    MidiBuffer liveMidi, auditionMidi, trackMidi;
+    std::atomic<int> auditionTrackId { 0 };
+    std::atomic<bool> allNotesOffRequested { false };
+
+    AudioBuffer<float> masterBuf, silence;
+
+    // click
+    std::atomic<int64> clickLastBeat { -1000000 };
+    int clickSample = -1;
+    float clickFreq = 1000.0f;
+
+    // MIDI recording
+    static constexpr int kRecFifoSize = 8192;
+    AbstractFifo recFifo { kRecFifoSize };
+    std::vector<RecEvent> recFifoStore = std::vector<RecEvent> (kRecFifoSize);
+    std::vector<RecEvent> recEvents;
+    std::atomic<bool> recordingMidi { false };
+    std::vector<int> recMidiTracks, recAudioTracks;
+
+    TimeSliceThread writerThread { "DAW audio writer" };
+    StringArray seenMidiIds;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Engine)
+};

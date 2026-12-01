@@ -1,0 +1,5 @@
+JUCE/
+build/
+check.sh
+*.user
+.vs/

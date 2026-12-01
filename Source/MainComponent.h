@@ -1,0 +1,659 @@
+#pragma once
+#include "AppContext.h"
+#include "Timeline.h"
+#include "PianoRoll.h"
+
+// ---------------------------------------------------------------------------
+class PluginEditorWindow : public DocumentWindow
+{
+public:
+    PluginEditorWindow (AudioPluginInstance& p, std::function<void (PluginEditorWindow*)> onClose)
+        : DocumentWindow (p.getName(), ui::kPanel, DocumentWindow::closeButton),
+          proc (&p), closeCb (std::move (onClose))
+    {
+        setUsingNativeTitleBar (true);
+        if (auto* ed = p.createEditorIfNeeded())
+        {
+            setContentOwned (ed, true);
+            setResizable (ed->isResizable(), false);
+        }
+        else
+        {
+            setContentOwned (new GenericAudioProcessorEditor (p), true);
+        }
+        centreWithSize (getWidth(), getHeight());
+        setVisible (true);
+    }
+
+    void closeButtonPressed() override { if (closeCb) closeCb (this); }
+
+    AudioProcessor* proc;
+
+private:
+    std::function<void (PluginEditorWindow*)> closeCb;
+};
+
+// ---------------------------------------------------------------------------
+class MainComponent : public Component,
+                      public ui::Host,
+                      private Timer,
+                      private ChangeListener
+{
+public:
+    static constexpr int kToolbarH = 52;
+
+    MainComponent (Engine& e, ApplicationProperties& p)
+        : engine (e), props (p), arrangement (e, *this), roll (e, *this), resizeBar (*this)
+    {
+        setWantsKeyboardFocus (true);
+
+        auto setupButton = [this] (TextButton& b, const String& text, const String& tip, std::function<void()> fn)
+        {
+            addAndMakeVisible (b);
+            b.setButtonText (text);
+            b.setTooltip (tip);
+            b.setMouseClickGrabsKeyboardFocus (false);
+            b.onClick = std::move (fn);
+        };
+
+        setupButton (fileBtn, "File", "New / Open / Save project", [this] { showFileMenu(); });
+        setupButton (rewindBtn, "|<", "Back to the start (Home)", [this] { engine.setPosition (0.0); });
+        setupButton (playBtn, "Play", "Play / pause (Space)", [this] { togglePlay(); });
+        playBtn.setColour (TextButton::buttonOnColourId, Colour (0xff2f9e63));
+        setupButton (stopBtn, "Stop", "Stop (Space)", [this] { stopTransport(); });
+        setupButton (recBtn, "Record", "Record on the armed tracks (R)", [this] { toggleRecord(); });
+        recBtn.setColour (TextButton::buttonOnColourId, ui::kRed);
+
+        setupButton (metroBtn, "Click", "Metronome", [this] { engine.metronomeOn = metroBtn.getToggleState(); });
+        metroBtn.setClickingTogglesState (true);
+        metroBtn.setToggleState (engine.metronomeOn.load(), dontSendNotification);
+        metroBtn.setColour (TextButton::buttonOnColourId, ui::kAccent);
+
+        setupButton (countInBtn, "Count-in", "One bar of clicks before recording starts", [this] { engine.countInOn = countInBtn.getToggleState(); });
+        countInBtn.setClickingTogglesState (true);
+        countInBtn.setToggleState (engine.countInOn.load(), dontSendNotification);
+        countInBtn.setColour (TextButton::buttonOnColourId, ui::kAccent);
+
+        addAndMakeVisible (bpmCaption);
+        bpmCaption.setText ("BPM", dontSendNotification);
+        bpmCaption.setColour (Label::textColourId, ui::kDimText);
+        bpmCaption.setJustificationType (Justification::centredRight);
+
+        addAndMakeVisible (bpmLabel);
+        bpmLabel.setEditable (false, true);
+        bpmLabel.setText (String (engine.bpm.load(), 1), dontSendNotification);
+        bpmLabel.setJustificationType (Justification::centred);
+        bpmLabel.setColour (Label::backgroundColourId, Colours::black.withAlpha (0.35f));
+        bpmLabel.setColour (Label::textColourId, ui::kText);
+        bpmLabel.setTooltip ("Tempo (double-click to edit)");
+        bpmLabel.onTextChange = [this]
+        {
+            const double v = jlimit (30.0, 300.0, bpmLabel.getText().getDoubleValue());
+            engine.bpm = v;
+            bpmLabel.setText (String (v, 1), dontSendNotification);
+            markDirty();
+            contentChanged();
+            arrangement.repaintLanes();
+        };
+
+        addAndMakeVisible (posLabel);
+        posLabel.setFont (Font (FontOptions (15.0f, Font::bold)));
+        posLabel.setColour (Label::textColourId, ui::kText);
+
+        setupButton (addAudioBtn, "+ Audio Track", "Add a track that records from your sound card", [this] { engine.addTrack (Track::Type::Audio); markDirty(); });
+        setupButton (addInstrBtn, "+ Instrument Track", "Add a track that plays a VST3 instrument from your MIDI keyboard", [this] { engine.addTrack (Track::Type::Instrument); markDirty(); });
+        setupButton (settingsBtn, "Audio/MIDI Settings", "Choose your sound card and MIDI keyboard", [this] { showAudioSettings(); });
+        setupButton (pluginsBtn, "Plug-ins", "Scan and manage VST3 plug-ins", [this] { showPluginManager(); });
+        setupButton (exportBtn, "Export WAV", "Mix all tracks down to one WAV file", [this] { exportMixdown(); });
+
+        addAndMakeVisible (masterSlider);
+        masterSlider.setSliderStyle (Slider::LinearHorizontal);
+        masterSlider.setTextBoxStyle (Slider::NoTextBox, true, 0, 0);
+        masterSlider.setRange (0.0, 1.2, 0.001);
+        masterSlider.setValue (engine.masterGain.load(), dontSendNotification);
+        masterSlider.setDoubleClickReturnValue (true, 0.9);
+        masterSlider.setTooltip ("Master volume");
+        masterSlider.onValueChange = [this] { engine.masterGain = (float) masterSlider.getValue(); markDirty(); };
+
+        addAndMakeVisible (arrangement);
+        addChildComponent (resizeBar);
+        addChildComponent (roll);
+
+        engine.onPluginWillBeDestroyed = [this] (AudioProcessor* proc)
+        {
+            for (int i = editors.size(); --i >= 0;)
+                if (editors[i]->proc == proc) editors.remove (i);
+        };
+
+        engine.addChangeListener (this);
+        engine.deviceManager.addChangeListener (this);
+        engine.knownPlugins.addChangeListener (this);
+
+        arrangement.rebuild();
+        startTimerHz (30);
+
+        MessageManager::callAsync ([safe = SafePointer<MainComponent> (this)]
+        {
+            if (safe == nullptr) return;
+            safe->grabKeyboardFocus();
+            if (safe->engine.knownPlugins.getNumTypes() == 0) safe->scanForPlugins();
+        });
+    }
+
+    ~MainComponent() override
+    {
+        stopTimer();
+        engine.onPluginWillBeDestroyed = nullptr;
+        engine.removeChangeListener (this);
+        engine.deviceManager.removeChangeListener (this);
+        engine.knownPlugins.removeChangeListener (this);
+        editors.clear();
+    }
+
+    std::function<void (const String&)> onTitleChanged;
+
+    // ---- ui::Host -----------------------------------------------------------
+    void markDirty() override { dirty = true; updateTitle(); }
+
+    void contentChanged() override
+    {
+        arrangement.updateSizes();
+        if (rollVisible) roll.refresh();
+    }
+
+    void pickPlugin (int trackId, bool instrument) override
+    {
+        std::vector<PluginDescription> list;
+        for (auto& d : engine.knownPlugins.getTypes())
+            if (d.isInstrument == instrument) list.push_back (d);
+        std::sort (list.begin(), list.end(), [] (const PluginDescription& a, const PluginDescription& b)
+                   { return a.name.compareIgnoreCase (b.name) < 0; });
+
+        PopupMenu menu;
+        if (list.empty())
+        {
+            menu.addItem (-1, String ("(no ") + (instrument ? "instrument" : "effect") + " plug-ins found yet)", false);
+        }
+        else if (list.size() <= 18)
+        {
+            for (size_t i = 0; i < list.size(); ++i) menu.addItem ((int) i + 1, list[i].name);
+        }
+        else
+        {
+            std::map<String, PopupMenu> byMaker;
+            for (size_t i = 0; i < list.size(); ++i)
+            {
+                auto maker = list[i].manufacturerName.isEmpty() ? String ("Other") : list[i].manufacturerName;
+                byMaker[maker].addItem ((int) i + 1, list[i].name);
+            }
+            for (auto& kv : byMaker) menu.addSubMenu (kv.first, kv.second);
+        }
+        menu.addSeparator();
+        menu.addItem (100000, "Scan for plug-ins...");
+
+        menu.showMenuAsync (PopupMenu::Options(), [this, safe = SafePointer<MainComponent> (this), list, trackId, instrument] (int r)
+        {
+            if (safe == nullptr || r <= 0) return;
+            if (r == 100000) { scanForPlugins(); return; }
+            if ((size_t) r > list.size()) return;
+            const auto desc = list[(size_t) r - 1];
+            engine.loadPluginAsync (desc, [safe, trackId, instrument, desc] (std::unique_ptr<AudioPluginInstance> inst, const String& err)
+            {
+                if (safe == nullptr) return;
+                if (inst == nullptr)
+                {
+                    AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Plug-in",
+                                                      "Could not load \"" + desc.name + "\".\n" + err);
+                    return;
+                }
+                if (instrument) safe->engine.setInstrument (trackId, std::move (inst), desc);
+                else            safe->engine.addEffect (trackId, std::move (inst), desc);
+                safe->markDirty();
+            });
+        });
+    }
+
+    void openPluginEditor (AudioPluginInstance& p) override
+    {
+        for (auto* w : editors)
+            if (w->proc == &p) { w->toFront (true); return; }
+        editors.add (new PluginEditorWindow (p, [safe = SafePointer<MainComponent> (this)] (PluginEditorWindow* w)
+        {
+            MessageManager::callAsync ([safe, w]
+            {
+                if (safe != nullptr)
+                    for (int i = safe->editors.size(); --i >= 0;)
+                        if (safe->editors[i] == w) safe->editors.remove (i);
+            });
+        }));
+    }
+
+    void selectClip (const ui::Selection& s) override
+    {
+        selection = s;
+        if (s.valid() && s.isMidi)
+        {
+            roll.setClip (s.trackId, s.clipId);
+            showRoll (true);
+        }
+        arrangement.repaintLanes();
+    }
+
+    ui::Selection getSelection() const override { return selection; }
+    void closePianoRoll() override { showRoll (false); }
+
+    // ---- transport ------------------------------------------------------------
+    void togglePlay()
+    {
+        if (engine.playing.load()) stopTransport();
+        else engine.play();
+    }
+
+    void stopTransport()
+    {
+        const bool wasRecording = engine.recording.load();
+        engine.stop();
+        if (wasRecording) markDirty();
+        arrangement.updatePlayhead();
+    }
+
+    void toggleRecord()
+    {
+        if (engine.recording.load()) { stopTransport(); return; }
+        if (engine.playing.load()) engine.stop();
+        String err;
+        if (! engine.startRecording (err))
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Cannot record yet", err);
+    }
+
+    bool keyPressed (const KeyPress& k) override
+    {
+        const auto ctrl = ModifierKeys::ctrlModifier;
+        if (k == KeyPress::spaceKey) { togglePlay(); return true; }
+        if (k == KeyPress::escapeKey) { stopTransport(); return true; }
+        if (k == KeyPress::homeKey) { engine.setPosition (0.0); return true; }
+        if (k == KeyPress ('r')) { toggleRecord(); return true; }
+        if (k == KeyPress ('s', ctrl, 0)) { saveProject(); return true; }
+        if (k == KeyPress ('o', ctrl, 0)) { openProject(); return true; }
+        if (k == KeyPress ('n', ctrl, 0)) { newProject(); return true; }
+        if (k == KeyPress ('e', ctrl, 0)) { exportMixdown(); return true; }
+        return false;
+    }
+
+    // ---- project files -----------------------------------------------------------
+    void showFileMenu()
+    {
+        PopupMenu m;
+        m.addItem (1, "New project");
+        m.addItem (2, "Open project...");
+        m.addItem (3, "Save project");
+        m.addItem (4, "Save project as...");
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&fileBtn), [this, safe = SafePointer<MainComponent> (this)] (int r)
+        {
+            if (safe == nullptr) return;
+            if (r == 1) newProject();
+            else if (r == 2) openProject();
+            else if (r == 3) saveProject();
+            else if (r == 4) saveProjectAs();
+        });
+    }
+
+    void newProject()
+    {
+        confirmDiscard ([this]
+        {
+            stopTransport();
+            selection = {};
+            showRoll (false);
+            engine.clearProject();
+            engine.bpm = 120.0;
+            engine.masterGain = 0.9f;
+            bpmLabel.setText ("120.0", dontSendNotification);
+            masterSlider.setValue (0.9, dontSendNotification);
+            engine.setPosition (0.0);
+            projectFile = File();
+            dirty = false;
+            updateTitle();
+            engine.sendChangeMessage();
+        });
+    }
+
+    void openProject()
+    {
+        confirmDiscard ([this]
+        {
+            chooser = std::make_unique<FileChooser> ("Open project", projectFile.getParentDirectory(), "*.sdaw");
+            chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                                  [this, safe = SafePointer<MainComponent> (this)] (const FileChooser& fc)
+            {
+                if (safe == nullptr) return;
+                auto f = fc.getResult();
+                if (f.existsAsFile()) loadFile (f);
+            });
+        });
+    }
+
+    void loadFile (const File& f)
+    {
+        stopTransport();
+        selection = {};
+        showRoll (false);
+        String warnings;
+        if (! engine.loadProject (f, warnings))
+        {
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Open project", warnings);
+            return;
+        }
+        projectFile = f;
+        dirty = false;
+        bpmLabel.setText (String (engine.bpm.load(), 1), dontSendNotification);
+        masterSlider.setValue (engine.masterGain.load(), dontSendNotification);
+        updateTitle();
+        if (warnings.isNotEmpty())
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Some things could not be loaded", warnings);
+    }
+
+    void saveProject (std::function<void (bool)> done = {})
+    {
+        if (projectFile == File()) saveProjectAs (std::move (done));
+        else doSave (projectFile, std::move (done));
+    }
+
+    void saveProjectAs (std::function<void (bool)> done = {})
+    {
+        auto startDir = projectFile != File() ? projectFile
+                                              : File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("My song.sdaw");
+        chooser = std::make_unique<FileChooser> ("Save project", startDir, "*.sdaw");
+        chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::warnAboutOverwriting,
+                              [this, safe = SafePointer<MainComponent> (this), done] (const FileChooser& fc)
+        {
+            if (safe == nullptr) return;
+            auto f = fc.getResult();
+            if (f == File()) { if (done) done (false); return; }
+            doSave (f.withFileExtension ("sdaw"), done);
+        });
+    }
+
+    void doSave (const File& f, std::function<void (bool)> done)
+    {
+        String err;
+        const bool ok = engine.saveProject (f, err);
+        if (ok) { projectFile = f; dirty = false; updateTitle(); }
+        else AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Save project", err);
+        if (done) done (ok);
+    }
+
+    void confirmDiscard (std::function<void()> proceed)
+    {
+        if (! dirty) { proceed(); return; }
+        AlertWindow::showAsync (MessageBoxOptions().withIconType (MessageBoxIconType::QuestionIcon)
+                                    .withTitle ("Unsaved changes")
+                                    .withMessage ("Do you want to save your project first?")
+                                    .withButton ("Save").withButton ("Don't save").withButton ("Cancel"),
+                                [this, safe = SafePointer<MainComponent> (this), proceed] (int r)
+        {
+            if (safe == nullptr) return;
+            if (r == 0) saveProject ([proceed] (bool ok) { if (ok) proceed(); });
+            else if (r == 1) proceed();
+        });
+    }
+
+    void requestQuit()
+    {
+        confirmDiscard ([] { JUCEApplication::getInstance()->quit(); });
+    }
+
+    void saveSettings()
+    {
+        auto* us = props.getUserSettings();
+        if (us == nullptr) return;
+        if (auto xml = engine.deviceManager.createStateXml()) us->setValue ("audioDeviceState", xml.get());
+        if (auto xml = engine.knownPlugins.createXml()) us->setValue ("knownPlugins", xml.get());
+        us->saveIfNeeded();
+    }
+
+    // ---- dialogs ----------------------------------------------------------------------
+    void showAudioSettings()
+    {
+        auto* c = new AudioDeviceSelectorComponent (engine.deviceManager, 0, 16, 0, 2, true, false, true, false);
+        c->setSize (540, 500);
+        DialogWindow::LaunchOptions o;
+        o.content.setOwned (c);
+        o.dialogTitle = "Audio / MIDI Settings";
+        o.componentToCentreAround = this;
+        o.dialogBackgroundColour = ui::kPanel;
+        o.escapeKeyTriggersCloseButton = true;
+        o.useNativeTitleBar = true;
+        o.resizable = false;
+        o.launchAsync();
+    }
+
+    void showPluginManager()
+    {
+        auto pedal = props.getUserSettings()->getFile().getSiblingFile ("RecentlyCrashedPluginsList");
+        auto* c = new PluginListComponent (engine.formatManager, engine.knownPlugins, pedal, props.getUserSettings(), true);
+        c->setSize (720, 500);
+        DialogWindow::LaunchOptions o;
+        o.content.setOwned (c);
+        o.dialogTitle = "VST3 Plug-ins  (Options > Scan for new or updated VST3 plug-ins)";
+        o.componentToCentreAround = this;
+        o.dialogBackgroundColour = ui::kPanel;
+        o.escapeKeyTriggersCloseButton = true;
+        o.useNativeTitleBar = true;
+        o.resizable = true;
+        o.launchAsync();
+    }
+
+    void scanForPlugins()
+    {
+        struct ScanJob : ThreadWithProgressWindow
+        {
+            ScanJob (Engine& e, File p) : ThreadWithProgressWindow ("Looking for VST3 plug-ins...", true, true), engine (e), pedal (std::move (p)) {}
+            void run() override
+            {
+                for (int i = 0; i < engine.formatManager.getNumFormats(); ++i)
+                {
+                    auto* fmt = engine.formatManager.getFormat (i);
+                    PluginDirectoryScanner scanner (engine.knownPlugins, *fmt, fmt->getDefaultLocationsToSearch(), true, pedal);
+                    String name;
+                    for (;;)
+                    {
+                        if (threadShouldExit()) return;
+                        setStatusMessage ("Checking: " + name);
+                        setProgress (scanner.getProgress());
+                        if (! scanner.scanNextFile (true, name)) break;
+                    }
+                }
+            }
+            Engine& engine;
+            File pedal;
+        };
+
+        ScanJob job (engine, props.getUserSettings()->getFile().getSiblingFile ("RecentlyCrashedPluginsList"));
+        job.runThread();
+        saveSettings();
+    }
+
+    void exportMixdown()
+    {
+        if (engine.recording.load()) return;
+        stopTransport();
+        auto start = projectFile != File() ? projectFile.withFileExtension ("wav")
+                                           : File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Mixdown.wav");
+        chooser = std::make_unique<FileChooser> ("Export mixdown", start, "*.wav");
+        chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::warnAboutOverwriting,
+                              [this, safe = SafePointer<MainComponent> (this)] (const FileChooser& fc)
+        {
+            if (safe == nullptr) return;
+            auto f = fc.getResult();
+            if (f == File()) return;
+            runExport (f.withFileExtension ("wav"));
+        });
+    }
+
+    void runExport (const File& f)
+    {
+        struct Job : ThreadWithProgressWindow
+        {
+            Job (Engine& e, File out) : ThreadWithProgressWindow ("Exporting mixdown...", true, true), engine (e), file (std::move (out)) {}
+            void run() override
+            {
+                ok = engine.renderMixdown (file, message, [this] (float p) { setProgress ((double) p); return ! threadShouldExit(); });
+            }
+            Engine& engine;
+            File file;
+            bool ok = false;
+            String message;
+        };
+
+        engine.deviceManager.removeAudioCallback (&engine);
+        Job job (engine, f);
+        job.runThread();
+        engine.deviceManager.addAudioCallback (&engine);
+
+        AlertWindow::showMessageBoxAsync (job.ok ? MessageBoxIconType::InfoIcon : MessageBoxIconType::WarningIcon,
+                                          "Export mixdown", job.message);
+    }
+
+    // ---- layout ------------------------------------------------------------------------------
+    void setPianoHeight (int h)
+    {
+        pianoHeight = jlimit (160, jmax (160, getHeight() - kToolbarH - 160), h);
+        resized();
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto bar = r.removeFromTop (kToolbarH).reduced (8, 8);
+
+        auto left = [&] (Component& c, int w) { c.setBounds (bar.removeFromLeft (w)); bar.removeFromLeft (6); };
+        auto right = [&] (Component& c, int w) { c.setBounds (bar.removeFromRight (w)); bar.removeFromRight (6); };
+
+        right (masterSlider, 90);
+        right (exportBtn, 92);
+        right (pluginsBtn, 72);
+        right (settingsBtn, 138);
+        right (addInstrBtn, 130);
+        right (addAudioBtn, 104);
+
+        left (fileBtn, 56);
+        left (rewindBtn, 38);
+        left (playBtn, 56);
+        left (stopBtn, 56);
+        left (recBtn, 70);
+        left (metroBtn, 56);
+        left (countInBtn, 76);
+        left (bpmCaption, 34);
+        left (bpmLabel, 58);
+        posLabel.setBounds (bar.removeFromLeft (jmin (240, bar.getWidth())));
+
+        if (rollVisible)
+        {
+            roll.setBounds (r.removeFromBottom (pianoHeight));
+            resizeBar.setBounds (r.removeFromBottom (6));
+        }
+        arrangement.setBounds (r);
+    }
+
+    void paint (Graphics& g) override
+    {
+        g.fillAll (ui::kBg);
+        g.setColour (ui::kPanel);
+        g.fillRect (0, 0, getWidth(), kToolbarH);
+        g.setColour (Colours::black.withAlpha (0.5f));
+        g.fillRect (0, kToolbarH - 1, getWidth(), 1);
+        g.setColour (ui::kDimText);
+        g.setFont (11.0f);
+        g.drawText ("MASTER", masterSlider.getX() - 50, masterSlider.getY(), 48, masterSlider.getHeight(), Justification::centredRight);
+    }
+
+private:
+    struct ResizeBar : public Component
+    {
+        ResizeBar (MainComponent& o) : owner (o) { setMouseCursor (MouseCursor::UpDownResizeCursor); }
+        void paint (Graphics& g) override { g.fillAll (ui::kPanelHi); }
+        void mouseDown (const MouseEvent&) override { startHeight = owner.pianoHeight; }
+        void mouseDrag (const MouseEvent& e) override { owner.setPianoHeight (startHeight - e.getDistanceFromDragStartY()); }
+        MainComponent& owner;
+        int startHeight = 0;
+    };
+
+    void showRoll (bool show)
+    {
+        if (rollVisible == show) return;
+        rollVisible = show;
+        roll.setVisible (show);
+        resizeBar.setVisible (show);
+        resized();
+        arrangement.updateSizes();
+    }
+
+    void updateTitle()
+    {
+        if (onTitleChanged)
+            onTitleChanged ("Simple DAW  -  " + (projectFile == File() ? String ("Untitled") : projectFile.getFileNameWithoutExtension())
+                            + (dirty ? " *" : ""));
+    }
+
+    void changeListenerCallback (ChangeBroadcaster* source) override
+    {
+        if (source == &engine)
+        {
+            arrangement.rebuild();
+            if (rollVisible && roll.getClip() == nullptr) showRoll (false);
+        }
+        else if (source == &engine.deviceManager)
+        {
+            arrangement.rebuild();      // the list of audio inputs may have changed
+            saveSettings();
+        }
+        else
+        {
+            saveSettings();
+        }
+    }
+
+    void timerCallback() override
+    {
+        engine.pollMidiRecording();
+        if (++tick % 60 == 0) engine.pollMidiDevices();
+
+        const double pos = engine.positionBeats.load();
+        const double secs = jmax (0.0, pos) * 60.0 / engine.bpm.load();
+        posLabel.setText (ui::formatBarBeat (pos) + "   " + String ((int) (secs / 60.0)) + ":" + String (secs - std::floor (secs / 60.0) * 60.0, 1).paddedLeft ('0', 4),
+                          dontSendNotification);
+
+        const bool rec = engine.recording.load();
+        const bool play = engine.playing.load() && ! rec;
+        if (recBtn.getToggleState() != rec) recBtn.setToggleState (rec, dontSendNotification);
+        if (playBtn.getToggleState() != play) playBtn.setToggleState (play, dontSendNotification);
+
+        arrangement.updatePlayhead();
+        if (rollVisible) roll.updatePlayhead();
+    }
+
+    Engine& engine;
+    ApplicationProperties& props;
+    TooltipWindow tooltipWindow { this, 500 };
+
+    TextButton fileBtn, rewindBtn, playBtn, stopBtn, recBtn, metroBtn, countInBtn;
+    TextButton addAudioBtn, addInstrBtn, settingsBtn, pluginsBtn, exportBtn;
+    Label bpmCaption, bpmLabel, posLabel;
+    Slider masterSlider;
+
+    ArrangementView arrangement;
+    PianoRoll roll;
+    ResizeBar resizeBar;
+
+    ui::Selection selection;
+    bool dirty = false;
+    bool rollVisible = false;
+    int pianoHeight = 320;
+    int tick = 0;
+    File projectFile;
+    OwnedArray<PluginEditorWindow> editors;
+    std::unique_ptr<FileChooser> chooser;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
+};
