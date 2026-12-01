@@ -320,11 +320,13 @@ public:
 
     void openProject()
     {
-        confirmDiscard ([this]
+        SafePointer<MainComponent> safe (this);
+        confirmDiscard ([this, safe]
         {
+            if (safe == nullptr) return;
             chooser = std::make_unique<FileChooser> ("Open project", projectFile.getParentDirectory(), "*.sdaw");
             chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
-                                  [this, safe = SafePointer<MainComponent> (this)] (const FileChooser& fc)
+                                  [this, safe] (const FileChooser& fc)
             {
                 if (safe == nullptr) return;
                 auto f = fc.getResult();
