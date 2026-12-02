@@ -735,6 +735,124 @@ public:
     }
 
     // ---- clipboard -------------------------------------------------------------
+    // When a section is selected (dragged in the lanes) and it covers only part of the selected clip,
+    // copy / cut work on just that part. Otherwise they work on the whole clip.
+    bool partialOverlap (double clipStart, double clipEnd, double& a, double& b) const
+    {
+        if (! engine.hasLoopRange()) return false;
+        a = jmax (engine.loopStart.load(), clipStart);
+        b = jmin (engine.loopEnd.load(), clipEnd);
+        if (b - a <= 1.0e-6) return false;
+        return ! (a <= clipStart + 1.0e-6 && b >= clipEnd - 1.0e-6);     // covers everything: same as the whole clip
+    }
+
+    static MidiClip sliceMidi (const MidiClip& c, double a, double b)
+    {
+        const double rs = a - c.startBeat, re = b - c.startBeat;
+        MidiClip out;
+        out.name = c.name;
+        out.startBeat = a;
+        out.lengthBeats = b - a;
+        for (auto n : c.notes)
+        {
+            const double ns = n.start, ne = n.start + n.length;
+            if (ne <= rs || ns >= re) continue;
+            n.start = jmax (ns, rs) - rs;
+            n.length = jmin (ne, re) - jmax (ns, rs);
+            out.notes.push_back (n);
+        }
+        return out;
+    }
+
+    // part of an audio clip, between absolute beats a and b
+    AudioClip sliceAudio (const AudioClip& c, double a, double b) const
+    {
+        const double spb = c.sampleRate * 60.0 / engine.bpm.load();
+        const int from = jlimit (0, c.lengthSamples, roundToInt ((a - c.startBeat) * spb));
+        const int to = jlimit (from, c.lengthSamples, roundToInt ((b - c.startBeat) * spb));
+        AudioClip out = c;
+        out.startBeat = a;
+        out.offsetSamples = c.offsetSamples + from;
+        out.lengthSamples = to - from;
+        return out;
+    }
+
+    // Removes the part between a and b from the selected clip, leaving a left and/or right piece. Caller holds the lock.
+    ui::Selection removeSection (Track& t, const ui::Selection& sel, double a, double b)
+    {
+        ui::Selection ns;
+        ns.trackId = t.id;
+        ns.isMidi = sel.isMidi;
+        constexpr double eps = 1.0e-6;
+
+        if (sel.isMidi)
+        {
+            for (size_t i = 0; i < t.midiClips.size(); ++i)
+            {
+                if (t.midiClips[i].id != sel.clipId) continue;
+                const MidiClip c = t.midiClips[i];
+                const double rs = a - c.startBeat, re = b - c.startBeat;
+                std::vector<MidiClip> parts;
+                if (rs > eps)
+                {
+                    MidiClip left = c;
+                    left.lengthBeats = rs;
+                    left.notes.clear();
+                    for (auto n : c.notes)
+                        if (n.start < rs) { n.length = jmin (n.length, rs - n.start); left.notes.push_back (n); }
+                    parts.push_back (std::move (left));
+                }
+                if (re < c.lengthBeats - eps)
+                {
+                    MidiClip right;
+                    right.id = engine.nextId();
+                    right.name = c.name;
+                    right.startBeat = b;
+                    right.lengthBeats = c.lengthBeats - re;
+                    for (auto n : c.notes)
+                        if (n.start >= re - eps) { n.start -= re; right.notes.push_back (n); }
+                    parts.push_back (std::move (right));
+                }
+                if (! parts.empty()) ns.clipId = parts.front().id;
+                t.midiClips.erase (t.midiClips.begin() + (long) i);
+                for (auto& p : parts) t.midiClips.push_back (std::move (p));
+                break;
+            }
+        }
+        else
+        {
+            for (size_t i = 0; i < t.audioClips.size(); ++i)
+            {
+                if (t.audioClips[i].id != sel.clipId) continue;
+                const AudioClip c = t.audioClips[i];
+                const double spb = c.sampleRate * 60.0 / engine.bpm.load();
+                const int from = jlimit (0, c.lengthSamples, roundToInt ((a - c.startBeat) * spb));
+                const int to = jlimit (from, c.lengthSamples, roundToInt ((b - c.startBeat) * spb));
+                std::vector<AudioClip> parts;
+                if (from > 0)
+                {
+                    AudioClip left = c;
+                    left.lengthSamples = from;
+                    parts.push_back (std::move (left));
+                }
+                if (to < c.lengthSamples)
+                {
+                    AudioClip right = c;
+                    right.id = engine.nextId();
+                    right.startBeat = b;
+                    right.offsetSamples = c.offsetSamples + to;
+                    right.lengthSamples = c.lengthSamples - to;
+                    parts.push_back (std::move (right));
+                }
+                if (! parts.empty()) ns.clipId = parts.front().id;
+                t.audioClips.erase (t.audioClips.begin() + (long) i);
+                for (auto& p : parts) t.audioClips.push_back (std::move (p));
+                break;
+            }
+        }
+        return ns;
+    }
+
     void copySelected (bool cut)
     {
         const auto sel = host.getSelection();
@@ -742,20 +860,45 @@ public:
         auto* t = engine.findTrack (sel.trackId);
         if (t == nullptr) return;
         auto& cb = ui::clipboard();
-        bool found = false;
+        bool found = false, partial = false;
+        double pa = 0.0, pb = 0.0;
         if (sel.isMidi)
         {
             for (auto& c : t->midiClips)
-                if (c.id == sel.clipId) { cb.midi = c; cb.kind = ui::Clipboard::Kind::MidiClip; found = true; }
+                if (c.id == sel.clipId)
+                {
+                    partial = partialOverlap (c.startBeat, c.endBeat(), pa, pb);
+                    cb.midi = partial ? sliceMidi (c, pa, pb) : c;
+                    cb.kind = ui::Clipboard::Kind::MidiClip;
+                    found = true;
+                }
         }
         else
         {
+            const double bpm = engine.bpm.load();
             for (auto& c : t->audioClips)
-                if (c.id == sel.clipId) { cb.audio = c; cb.kind = ui::Clipboard::Kind::AudioClip; found = true; }
+                if (c.id == sel.clipId)
+                {
+                    partial = partialOverlap (c.startBeat, c.startBeat + c.lengthBeats (bpm), pa, pb);
+                    cb.audio = partial ? sliceAudio (c, pa, pb) : c;
+                    cb.kind = ui::Clipboard::Kind::AudioClip;
+                    found = true;
+                }
         }
         if (! found) return;
         cb.sourceTrackId = sel.trackId;
-        if (cut) deleteSelected();
+        if (! cut) return;
+
+        if (! partial) { deleteSelected(); return; }
+        ui::Selection ns;
+        {
+            const ScopedLock sl (engine.lock);
+            ns = removeSection (*t, sel, pa, pb);
+        }
+        host.selectClip (ns.clipId != 0 ? ns : ui::Selection());
+        host.markDirty();
+        host.contentChanged();
+        repaint();
     }
 
     // trackIndex < 0: use the selected track, else the track the clip came from, else the first matching track.
