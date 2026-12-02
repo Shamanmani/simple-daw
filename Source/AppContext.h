@@ -64,8 +64,19 @@ namespace ui
     // Copy / paste storage shared by the arrangement and the piano roll.
     struct Clipboard
     {
-        enum class Kind { None, MidiClip, AudioClip };
+        enum class Kind { None, MidiClip, AudioClip, Section };
         Kind kind = Kind::None;
+
+        // Kind::Section: everything inside a selected section, from all tracks
+        struct Piece
+        {
+            int trackId = 0;
+            bool isMidi = true;
+            MidiClip midi;
+            AudioClip audio;
+            double rel = 0.0;        // start relative to the beginning of the section
+        };
+        std::vector<Piece> pieces;
         MidiClip midi;
         AudioClip audio;
         int sourceTrackId = 0;

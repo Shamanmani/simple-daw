@@ -853,10 +853,112 @@ public:
         return ns;
     }
 
+    // No clip is selected but a section is: copy / cut / delete what lies inside it on every track.
+    bool sectionOperation (bool copy, bool remove)
+    {
+        if (! engine.hasLoopRange()) return false;
+        const double rs = engine.loopStart.load(), re = engine.loopEnd.load();
+        const double bpm = engine.bpm.load();
+
+        struct Target { Track* t; ui::Selection sel; double a, b; };
+        std::vector<Target> targets;
+        std::vector<ui::Clipboard::Piece> pieces;
+
+        for (auto& tp : engine.tracks)
+        {
+            for (auto& c : tp->midiClips)
+            {
+                const double a = jmax (rs, c.startBeat), b = jmin (re, c.endBeat());
+                if (b - a <= 1.0e-6) continue;
+                ui::Clipboard::Piece p;
+                p.trackId = tp->id; p.isMidi = true; p.midi = sliceMidi (c, a, b); p.rel = a - rs;
+                pieces.push_back (std::move (p));
+                ui::Selection s; s.trackId = tp->id; s.clipId = c.id; s.isMidi = true;
+                targets.push_back ({ tp.get(), s, a, b });
+            }
+            for (auto& c : tp->audioClips)
+            {
+                const double a = jmax (rs, c.startBeat), b = jmin (re, c.startBeat + c.lengthBeats (bpm));
+                if (b - a <= 1.0e-6) continue;
+                ui::Clipboard::Piece p;
+                p.trackId = tp->id; p.isMidi = false; p.audio = sliceAudio (c, a, b); p.rel = a - rs;
+                pieces.push_back (std::move (p));
+                ui::Selection s; s.trackId = tp->id; s.clipId = c.id; s.isMidi = false;
+                targets.push_back ({ tp.get(), s, a, b });
+            }
+        }
+        if (pieces.empty()) return false;
+
+        if (copy)
+        {
+            auto& cb = ui::clipboard();
+            cb.kind = ui::Clipboard::Kind::Section;
+            cb.pieces = std::move (pieces);
+        }
+        if (remove)
+        {
+            {
+                const ScopedLock sl (engine.lock);
+                for (auto& x : targets) removeSection (*x.t, x.sel, x.a, x.b);
+            }
+            host.selectClip ({});
+            host.markDirty();
+            host.contentChanged();
+            repaint();
+        }
+        return true;
+    }
+
+    void pasteSection (int trackIndex, double atBeat)
+    {
+        auto& cb = ui::clipboard();
+        if (cb.pieces.empty()) return;
+
+        auto indexOfTrack = [this] (int id)
+        {
+            for (size_t i = 0; i < engine.tracks.size(); ++i) if (engine.tracks[i]->id == id) return (int) i;
+            return -1;
+        };
+        int shift = 0;      // pasting from a track's menu moves everything to start on that track
+        if (trackIndex >= 0)
+            if (const int first = indexOfTrack (cb.pieces.front().trackId); first >= 0) shift = trackIndex - first;
+
+        const double pos = jmax (0.0, atBeat);
+        {
+            const ScopedLock sl (engine.lock);
+            for (auto& p : cb.pieces)
+            {
+                const int idx = indexOfTrack (p.trackId) + shift;
+                if (indexOfTrack (p.trackId) < 0 || ! isPositiveAndBelow (idx, (int) engine.tracks.size())) continue;
+                auto& tr = *engine.tracks[(size_t) idx];
+                if ((tr.type == Track::Type::Instrument) != p.isMidi) continue;
+                if (p.isMidi)
+                {
+                    MidiClip c = p.midi;
+                    c.id = engine.nextId();
+                    c.startBeat = pos + p.rel;
+                    for (auto& n : c.notes) n.id = engine.nextId();
+                    tr.midiClips.push_back (std::move (c));
+                }
+                else
+                {
+                    AudioClip c = p.audio;
+                    c.id = engine.nextId();
+                    c.startBeat = pos + p.rel;
+                    tr.audioClips.push_back (std::move (c));
+                }
+            }
+        }
+        host.selectClip ({});
+        host.markDirty();
+        host.contentChanged();
+        repaint();
+    }
+
     void copySelected (bool cut)
     {
         const auto sel = host.getSelection();
-        if (! sel.valid()) return;
+        if (! sel.valid()) { sectionOperation (true, cut); return; }
         auto* t = engine.findTrack (sel.trackId);
         if (t == nullptr) return;
         auto& cb = ui::clipboard();
@@ -906,6 +1008,7 @@ public:
     {
         auto& cb = ui::clipboard();
         if (cb.kind == ui::Clipboard::Kind::None) return;
+        if (cb.kind == ui::Clipboard::Kind::Section) { pasteSection (trackIndex, atBeat); return; }
         const bool wantMidi = cb.kind == ui::Clipboard::Kind::MidiClip;
         const auto type = wantMidi ? Track::Type::Instrument : Track::Type::Audio;
 
@@ -958,7 +1061,7 @@ public:
     void deleteSelected()
     {
         const auto sel = host.getSelection();
-        if (! sel.valid()) return;
+        if (! sel.valid()) { sectionOperation (false, true); return; }
         auto* t = engine.findTrack (sel.trackId);
         if (t == nullptr) return;
 
@@ -1192,8 +1295,9 @@ private:
         if (! isPositiveAndBelow (ti, (int) engine.tracks.size())) return;
         const double beat = ui::snapTo (x / view.pxPerBeat, engine.beatUnit());
         auto& cb = ui::clipboard();
-        const bool ok = cb.kind != ui::Clipboard::Kind::None
-                        && (cb.kind == ui::Clipboard::Kind::MidiClip) == (engine.tracks[(size_t) ti]->type == Track::Type::Instrument);
+        const bool ok = cb.kind == ui::Clipboard::Kind::Section
+                        || (cb.kind != ui::Clipboard::Kind::None
+                            && (cb.kind == ui::Clipboard::Kind::MidiClip) == (engine.tracks[(size_t) ti]->type == Track::Type::Instrument));
         PopupMenu m;
         m.addItem (1, "Paste here  (Ctrl+V pastes at the playhead)", ok);
         m.addSeparator();
