@@ -456,8 +456,9 @@ public:
                                 [this, safe = SafePointer<MainComponent> (this), proceed] (int r)
         {
             if (safe == nullptr) return;
-            if (r == 0) saveProject ([proceed] (bool ok) { if (ok) proceed(); });
-            else if (r == 1) proceed();
+            // JUCE reports the first button as 1, the second as 2 and the last (Cancel) as 0.
+            if (r == 1) saveProject ([proceed] (bool ok) { if (ok) proceed(); });
+            else if (r == 2) proceed();
         });
     }
 
@@ -507,7 +508,7 @@ public:
                                     .withButton ("Update now").withButton ("Later"),
                                 [safe, info] (int r)
         {
-            if (safe == nullptr || r != 0) return;
+            if (safe == nullptr || r != 1) return;      // first button = 1, "Later" = 0
             safe->confirmDiscard ([safe, info] { if (safe != nullptr) safe->runUpdate (info); });
         });
     }

@@ -71,7 +71,7 @@ public:
                                         .withButton ("Delete").withButton ("Cancel"),
                                     [&e = engine, id = trackId, &h = host] (int result)
                                     {
-                                        if (result == 0) { e.removeTrack (id); h.markDirty(); }
+                                        if (result == 1) { e.removeTrack (id); h.markDirty(); }   // first button = 1, Cancel = 0
                                     });
         };
 
