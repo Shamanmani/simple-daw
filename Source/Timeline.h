@@ -961,6 +961,35 @@ public:
         if (! sel.valid()) return;
         auto* t = engine.findTrack (sel.trackId);
         if (t == nullptr) return;
+
+        // A selected section that covers only part of the clip: delete just that part.
+        double pa = 0.0, pb = 0.0;
+        bool partial = false;
+        if (sel.isMidi)
+        {
+            for (auto& c : t->midiClips)
+                if (c.id == sel.clipId) partial = partialOverlap (c.startBeat, c.endBeat(), pa, pb);
+        }
+        else
+        {
+            const double bpm = engine.bpm.load();
+            for (auto& c : t->audioClips)
+                if (c.id == sel.clipId) partial = partialOverlap (c.startBeat, c.startBeat + c.lengthBeats (bpm), pa, pb);
+        }
+        if (partial)
+        {
+            ui::Selection ns;
+            {
+                const ScopedLock sl (engine.lock);
+                ns = removeSection (*t, sel, pa, pb);
+            }
+            host.selectClip (ns.clipId != 0 ? ns : ui::Selection());
+            host.markDirty();
+            host.contentChanged();
+            repaint();
+            return;
+        }
+
         {
             const ScopedLock sl (engine.lock);
             if (sel.isMidi)
