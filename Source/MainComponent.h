@@ -910,6 +910,8 @@ private:
         String shown = midiInputsText;
         if (stamp != 0 && age < 6000)
             shown += "      Last message: " + device + " - " + text;
+        if (const auto co = engine.getClockOutputNames(); co.isNotEmpty())
+            shown += "      Sending clock to: " + co;
         if (const double kb = engine.midiSniffer.getClockBpm (1000); kb > 0.0)
             shown += "      Keyboard clock: " + String (kb, 1) + " BPM";
         const uint32 learned = engine.midiSniffer.learnedStamp.load();

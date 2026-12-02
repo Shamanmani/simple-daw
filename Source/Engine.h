@@ -128,7 +128,17 @@ public:
     // ---- audio / MIDI devices ----
     AudioDeviceManager deviceManager;
     String initAudio (const XmlElement* savedState);
-    void pollMidiDevices();                  // enables newly plugged-in MIDI inputs
+    void pollMidiDevices();                  // enables newly plugged-in MIDI inputs, opens the matching MIDI outputs
+
+    // MIDI clock (24 pulses per quarter note) is sent at the song tempo to the MIDI output that belongs to
+    // each enabled keyboard, so its arpeggiator / note repeat can run when it is set to "external sync".
+    String getClockOutputNames() const
+    {
+        const ScopedLock sl (clockLock);
+        StringArray n;
+        for (auto& o : clockOuts) n.add (o->getName());
+        return n.joinIntoString (", ");
+    }
     double getSampleRate() const { return sampleRate; }
 
     // ---- plug-ins ----
@@ -179,6 +189,8 @@ private:
 
     int idCounter = 0;
     double playStartBeat = 0.0;
+    void processAudioBlock (const float* const* in, int numIn, float* const* out, int numOut,
+                            int numSamples, const AudioIODeviceCallbackContext&);
     double sampleRate = 44100.0;
 
     MidiMessageCollector midiCollector, auditionCollector;
@@ -203,6 +215,9 @@ private:
 
     TimeSliceThread writerThread { "DAW audio writer" };
     StringArray seenMidiIds;
+    mutable CriticalSection clockLock;
+    std::vector<std::unique_ptr<MidiOutput>> clockOuts;
+    double clockPhase = 0.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Engine)
 };

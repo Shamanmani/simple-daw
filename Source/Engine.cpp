@@ -26,6 +26,10 @@ Engine::~Engine()
     deviceManager.removeMidiInputDeviceCallback ({}, &midiCollector);
     deviceManager.removeAudioCallback (this);
     deviceManager.closeAudioDevice();
+    {
+        const ScopedLock sl (clockLock);
+        clockOuts.clear();
+    }
     writerThread.stopThread (2000);
     clearProject();
 }
@@ -49,6 +53,33 @@ void Engine::pollMidiDevices()
             seenMidiIds.add (d.identifier);
             if (! deviceManager.isMidiInputDeviceEnabled (d.identifier))
                 deviceManager.setMidiInputDeviceEnabled (d.identifier, true);
+        }
+    }
+
+    // Open the MIDI output that has the same name as an enabled keyboard (e.g. "V25") for sending clock.
+    StringArray enabledInputNames;
+    for (auto& d : MidiInput::getAvailableDevices())
+        if (deviceManager.isMidiInputDeviceEnabled (d.identifier)) enabledInputNames.add (d.name);
+
+    const auto outs = MidiOutput::getAvailableDevices();
+    const ScopedLock sl (clockLock);
+
+    for (int i = (int) clockOuts.size(); --i >= 0;)      // forget outputs that were unplugged
+    {
+        bool still = false;
+        for (auto& d : outs) if (d.identifier == clockOuts[(size_t) i]->getIdentifier()) still = true;
+        if (! still) clockOuts.erase (clockOuts.begin() + i);
+    }
+    for (auto& d : outs)
+    {
+        if (! enabledInputNames.contains (d.name)) continue;
+        bool open = false;
+        for (auto& o : clockOuts) if (o->getIdentifier() == d.identifier) open = true;
+        if (open) continue;
+        if (auto o = MidiOutput::openDevice (d.identifier))     // fails quietly if another program holds it
+        {
+            o->startBackgroundThread();
+            clockOuts.push_back (std::move (o));
         }
     }
 }
@@ -524,7 +555,27 @@ void Engine::audioDeviceAboutToStart (AudioIODevice* device)
 
 void Engine::audioDeviceIOCallbackWithContext (const float* const* in, int numIn,
                                                float* const* out, int numOut,
-                                               int numSamples, const AudioIODeviceCallbackContext&)
+                                               int numSamples, const AudioIODeviceCallbackContext& ctx)
+{
+    processAudioBlock (in, numIn, out, numOut, numSamples, ctx);
+
+    const ScopedTryLock cl (clockLock);
+    if (cl.isLocked() && ! clockOuts.empty())
+    {
+        const double tps = bpm.load() * 0.4 / sampleRate;           // MIDI clock ticks per sample
+        MidiBuffer clk;
+        double t = (1.0 - clockPhase) / tps;
+        while (t < numSamples) { clk.addEvent (MidiMessage (0xf8), (int) t); t += 1.0 / tps; }
+        clockPhase = std::fmod (clockPhase + tps * numSamples, 1.0);
+        if (! clk.isEmpty())
+            for (auto& o : clockOuts)
+                o->sendBlockOfMessages (clk, Time::getMillisecondCounter() + 25.0, sampleRate);
+    }
+}
+
+void Engine::processAudioBlock (const float* const* in, int numIn,
+                                float* const* out, int numOut,
+                                int numSamples, const AudioIODeviceCallbackContext&)
 {
     ScopedNoDenormals noDenormals;
     const ScopedTryLock stl (lock);
