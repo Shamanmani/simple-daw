@@ -21,6 +21,8 @@ WizardStyle=modern
 UninstallDisplayIcon={app}\Simple DAW.exe
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+CloseApplications=yes
+RestartApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"

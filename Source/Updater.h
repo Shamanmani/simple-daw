@@ -19,6 +19,29 @@ namespace updater
 
     inline String currentId() { return String (SDAW_BUILD_ID); }
     inline bool isDevBuild()  { return currentId() == "dev"; }
+    inline String shortId (const String& id) { return id.substring (0, 7); }
+
+    // A plain text log in the temp folder, so a failed update can be diagnosed afterwards.
+    inline File logFile()          { return File::getSpecialLocation (File::tempDirectory).getChildFile ("SimpleDAW-update.log"); }
+    inline File installerLogFile() { return File::getSpecialLocation (File::tempDirectory).getChildFile ("SimpleDAW-setup.log"); }
+    inline void log (const String& msg)
+    {
+        logFile().appendText (Time::getCurrentTime().toString (true, true, true, true) + "  " + msg + "\n");
+    }
+
+    // Written just before the installer starts; the next start checks whether the update really arrived.
+    inline File pendingFile() { return File::getSpecialLocation (File::tempDirectory).getChildFile ("SimpleDAW-update-pending.txt"); }
+    inline void writePending (const String& targetId) { pendingFile().replaceWithText (targetId); }
+
+    // Returns the id we expected to become (empty if no update was pending), and clears the marker.
+    inline String takePending()
+    {
+        const auto f = pendingFile();
+        if (! f.existsAsFile()) return {};
+        const auto id = f.loadFileAsString().trim();
+        f.deleteFile();
+        return id;
+    }
 
     inline Info fetchLatest()
     {
@@ -31,6 +54,7 @@ namespace updater
                                                  .withExtraHeaders ("User-Agent: SimpleDAW\r\nAccept: application/vnd.github+json\r\n"));
         if (stream == nullptr)
         {
+            log ("fetchLatest: no stream, status " + String (status));
             info.error = "Could not reach GitHub. Check your internet connection.";
             return info;
         }
@@ -60,6 +84,7 @@ namespace updater
             return info;
         }
         info.ok = true;
+        log ("fetchLatest: installed " + currentId() + ", latest " + info.latestId);
         return info;
     }
 
@@ -98,6 +123,7 @@ namespace updater
             }
         }
         out.flush();
+        log ("download: " + String (got) + " bytes of " + String (total));
         if (got < 100000 || (total > 0 && got != total)) { error = "The downloaded file is incomplete."; return false; }
         return true;
     }

@@ -148,6 +148,7 @@ public:
             if (safe == nullptr) return;
             safe->grabKeyboardFocus();
             if (safe->engine.knownPlugins.getNumTypes() == 0) safe->scanForPlugins();
+            if (safe != nullptr) safe->reportPreviousUpdate();
             if (safe != nullptr) safe->checkForUpdates (false);
         });
     }
@@ -495,6 +496,25 @@ public:
         });
     }
 
+    // If the last start was an update attempt, tell the person whether it actually worked.
+    void reportPreviousUpdate()
+    {
+        const auto expected = updater::takePending();
+        if (expected.isEmpty()) return;
+        if (expected.equalsIgnoreCase (updater::currentId()))
+        {
+            updater::log ("startup: update to " + expected + " succeeded");
+            return;
+        }
+        updater::log ("startup: expected " + expected + " but running " + updater::currentId());
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Update did not install",
+            "The installer was started, but this is still the old version.\n\nRunning:  " + updater::shortId (updater::currentId())
+            + "\nExpected: " + updater::shortId (expected)
+            + "\n\nProgram location:\n" + File::getSpecialLocation (File::currentExecutableFile).getFullPathName()
+            + "\n\nPlease send the files SimpleDAW-update.log and SimpleDAW-setup.log from the folder:\n"
+            + updater::logFile().getParentDirectory().getFullPathName());
+    }
+
     void handleUpdateInfo (const updater::Info& info, bool manual)
     {
         if (! info.ok)
@@ -512,12 +532,18 @@ public:
         SafePointer<MainComponent> safe (this);
         AlertWindow::showAsync (MessageBoxOptions().withIconType (MessageBoxIconType::QuestionIcon)
                                     .withTitle ("Update available")
-                                    .withMessage ("A new version of Simple DAW is available.\nUpdate now? The program will close and reopen by itself.")
+                                    .withMessage ("A new version of Simple DAW is available.\n\nInstalled: " + updater::shortId (updater::currentId())
+                                                  + "\nAvailable: " + updater::shortId (info.latestId)
+                                                  + "\n\nUpdate now? The program will close and reopen by itself.")
                                     .withButton ("Update now").withButton ("Later"),
                                 [safe, info] (int r)
         {
             if (safe == nullptr || r != 1) return;      // first button = 1, "Later" = 0
-            safe->confirmDiscard ([safe, info] { if (safe != nullptr) safe->runUpdate (info); });
+            safe->confirmDiscard ([safe, info]
+            {
+                // Run after the dialog has fully closed, not from inside its callback.
+                MessageManager::callAsync ([safe, info] { if (safe != nullptr) safe->runUpdate (info); });
+            });
         });
     }
 
@@ -537,22 +563,35 @@ public:
         };
 
         const auto installer = File::getSpecialLocation (File::tempDirectory).getChildFile ("SimpleDAW-Setup.exe");
+        updater::log ("runUpdate: downloading " + info.downloadUrl);
         Job job (info.downloadUrl, installer);
         job.runThread();
         if (! job.ok)
         {
+            updater::log ("runUpdate: download failed: " + job.error);
             if (job.error != "Cancelled.")
                 AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Update", job.error);
             return;
         }
 
         stopTransport();
-        if (! installer.startAsProcess ("/SILENT /RELAUNCH=1"))
+        dirty = false;     // the person already decided about unsaved changes; the installer must be able to close us
+        updater::log ("runUpdate: starting " + installer.getFullPathName());
+        updater::writePending (info.latestId);
+        const String args = "/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RELAUNCH=1 /LOG=\""
+                            + updater::installerLogFile().getFullPathName() + "\"";
+        if (! installer.startAsProcess (args))
         {
-            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Update", "Could not start the installer:\n" + installer.getFullPathName());
+            updater::log ("runUpdate: startAsProcess failed");
+            updater::pendingFile().deleteFile();
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Update",
+                                              "Could not start the installer (it may have been blocked by antivirus or Windows):\n"
+                                              + installer.getFullPathName());
             return;
         }
-        JUCEApplication::getInstance()->quit();
+        updater::log ("runUpdate: installer started, quitting");
+        // Give Windows a moment to really start the installer before this program exits.
+        Timer::callAfterDelay (800, [] { JUCEApplication::getInstance()->quit(); });
     }
 
     void requestQuit()
