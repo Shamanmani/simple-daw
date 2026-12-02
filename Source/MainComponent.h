@@ -42,6 +42,7 @@ class MainComponent : public Component,
 {
 public:
     static constexpr int kToolbarH = 52;
+    static constexpr int kStatusH = 26;
 
     MainComponent (Engine& e, ApplicationProperties& p)
         : engine (e), props (p), arrangement (e, *this), roll (e, *this), resizeBar (*this)
@@ -98,6 +99,13 @@ public:
         };
 
         setupButton (sigBtn, signatureText(), "Time signature (beats per bar)", [this] { showSignatureMenu(); });
+
+        addAndMakeVisible (midiLabel);
+        midiLabel.setFont (Font (FontOptions (13.0f)));
+        midiLabel.setColour (Label::textColourId, ui::kDimText);
+        midiLabel.setMinimumHorizontalScale (1.0f);
+        setupButton (panicBtn, "Stop all notes", "Silence every instrument right away (use if a note gets stuck)", [this] { engine.panic(); });
+        refreshMidiInputsText();
 
         addAndMakeVisible (posLabel);
         posLabel.setFont (Font (FontOptions (15.0f, Font::bold)));
@@ -698,6 +706,13 @@ public:
         left (sigBtn, 52);
         posLabel.setBounds (bar.removeFromLeft (jmin (240, bar.getWidth())));
 
+        {
+            auto status = r.removeFromBottom (kStatusH).reduced (8, 2);
+            panicBtn.setBounds (status.removeFromRight (110));
+            status.removeFromLeft (16);          // room for the activity light
+            midiLabel.setBounds (status);
+        }
+
         if (rollVisible)
         {
             roll.setBounds (r.removeFromBottom (pianoHeight));
@@ -713,6 +728,10 @@ public:
         g.fillRect (0, 0, getWidth(), kToolbarH);
         g.setColour (Colours::black.withAlpha (0.5f));
         g.fillRect (0, kToolbarH - 1, getWidth(), 1);
+        g.setColour (Colours::black.withAlpha (0.25f));
+        g.fillRect (0, getHeight() - kStatusH, getWidth(), kStatusH);
+        g.setColour (midiLit ? ui::kAccent : ui::kPanelHi);
+        g.fillEllipse (12.0f, (float) getHeight() - kStatusH * 0.5f - 4.0f, 8.0f, 8.0f);
         g.setColour (ui::kDimText);
         g.setFont (11.0f);
         g.drawText ("MASTER", masterSlider.getX() - 50, masterSlider.getY(), 48, masterSlider.getHeight(), Justification::centredRight);
@@ -737,6 +756,40 @@ private:
         resizeBar.setVisible (show);
         resized();
         arrangement.updateSizes();
+    }
+
+    void refreshMidiInputsText()
+    {
+        StringArray names;
+        for (auto& d : MidiInput::getAvailableDevices())
+            if (engine.deviceManager.isMidiInputDeviceEnabled (d.identifier)) names.add (d.name);
+        midiInputsText = names.isEmpty() ? String ("No MIDI keyboard is switched on - open Audio/MIDI Settings")
+                                         : "MIDI inputs on: " + names.joinIntoString (", ");
+        updateMidiActivity (true);
+    }
+
+    void updateMidiActivity (bool force = false)
+    {
+        String device, text;
+        uint32 stamp = 0;
+        {
+            const ScopedLock sl (engine.midiSniffer.cs);
+            device = engine.midiSniffer.device;
+            text = engine.midiSniffer.text;
+            stamp = engine.midiSniffer.stamp;
+        }
+        const uint32 age = Time::getMillisecondCounter() - stamp;
+        const bool lit = stamp != 0 && age < 250;
+        String shown = midiInputsText;
+        if (stamp != 0 && age < 6000)
+            shown += "      Last message: " + device + " - " + text;
+        if (lit != midiLit || force || shown != midiLabel.getText())
+        {
+            const bool ledChanged = lit != midiLit;
+            midiLit = lit;
+            midiLabel.setText (shown, dontSendNotification);
+            if (ledChanged) repaint (0, getHeight() - kStatusH, 30, kStatusH);
+        }
     }
 
     void updateTitle()
@@ -767,7 +820,8 @@ private:
     void timerCallback() override
     {
         engine.pollMidiRecording();
-        if (++tick % 60 == 0) engine.pollMidiDevices();
+        if (++tick % 60 == 0) { engine.pollMidiDevices(); refreshMidiInputsText(); }
+        updateMidiActivity();
 
         const double pos = engine.positionBeats.load();
         const double secs = jmax (0.0, pos) * 60.0 / engine.bpm.load();
@@ -789,7 +843,9 @@ private:
 
     TextButton fileBtn, rewindBtn, playBtn, stopBtn, recBtn, metroBtn, countInBtn, sigBtn;
     TextButton addAudioBtn, addInstrBtn, settingsBtn, pluginsBtn, exportBtn;
-    Label bpmCaption, bpmLabel, posLabel;
+    Label bpmCaption, bpmLabel, posLabel, midiLabel;
+    TextButton panicBtn;
+    bool midiLit = false;
     Slider masterSlider;
 
     ArrangementView arrangement;
@@ -801,6 +857,7 @@ private:
     bool rollVisible = false;
     int pianoHeight = 320;
     int tick = 0;
+    String midiInputsText;
     bool updateCheckRunning = false;
     File projectFile;
     OwnedArray<PluginEditorWindow> editors;

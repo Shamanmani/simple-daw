@@ -22,6 +22,7 @@ Engine::Engine()
 
 Engine::~Engine()
 {
+    deviceManager.removeMidiInputDeviceCallback ({}, &midiSniffer);
     deviceManager.removeMidiInputDeviceCallback ({}, &midiCollector);
     deviceManager.removeAudioCallback (this);
     deviceManager.closeAudioDevice();
@@ -34,6 +35,7 @@ String Engine::initAudio (const XmlElement* savedState)
     auto err = deviceManager.initialise (2, 2, savedState, true);
     deviceManager.addAudioCallback (this);
     deviceManager.addMidiInputDeviceCallback ({}, &midiCollector);
+    deviceManager.addMidiInputDeviceCallback ({}, &midiSniffer);
     pollMidiDevices();
     return err;
 }

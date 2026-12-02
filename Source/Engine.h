@@ -38,6 +38,23 @@ public:
     void setPosition (double beats);
     void pollMidiRecording();                // call regularly from the message thread
     void auditionNote (int trackId, int pitch, bool on);
+    void panic() { allNotesOffRequested = true; }     // silence every instrument
+
+    // Remembers the most recent MIDI message and which device sent it (for the status bar).
+    struct MidiSniffer : public MidiInputCallback
+    {
+        void handleIncomingMidiMessage (MidiInput* source, const MidiMessage& m) override
+        {
+            if (m.isActiveSense() || m.isMidiClock()) return;
+            const ScopedLock sl (cs);
+            device = source != nullptr ? source->getName() : String ("?");
+            text = m.getDescription();
+            stamp = Time::getMillisecondCounter();
+        }
+        CriticalSection cs;
+        String device, text;
+        uint32 stamp = 0;
+    } midiSniffer;
 
     // ---- audio / MIDI devices ----
     AudioDeviceManager deviceManager;
