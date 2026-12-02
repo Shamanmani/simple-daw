@@ -615,17 +615,30 @@ public:
         repaint();
     }
 
-    void mouseMove (const MouseEvent& e) override
+    // The cursor is asked for by JUCE on every mouse move, so the double arrow appears as soon as
+    // the pointer touches a clip edge, without needing a click first.
+    MouseCursor getMouseCursor() override
     {
-        const auto h = hitTest (e.x, e.y);
-        setMouseCursor (h.clipId != 0 && (h.nearLeftEdge || h.nearRightEdge) ? MouseCursor::LeftRightResizeCursor
-                                                                             : MouseCursor::NormalCursor);
+        if (drag.mode == Drag::TrimLeft || drag.mode == Drag::TrimRight)
+            return MouseCursor::LeftRightResizeCursor;
+        if (drag.mode != Drag::None)
+            return MouseCursor::NormalCursor;
+
+        const auto p = getMouseXYRelative();
+        const auto h = hitTest (p.x, p.y);
+        return h.clipId != 0 && (h.nearLeftEdge || h.nearRightEdge) ? MouseCursor::LeftRightResizeCursor
+                                                                     : MouseCursor::NormalCursor;
     }
+
+    void mouseMove (const MouseEvent&) override { updateMouseCursor(); }
+
+    void mouseEnter (const MouseEvent&) override { updateMouseCursor(); }
 
     void mouseUp (const MouseEvent&) override
     {
         if (drag.mode != Drag::None && drag.moved) host.markDirty();
         drag = {};
+        updateMouseCursor();
     }
 
     void mouseDoubleClick (const MouseEvent& e) override
@@ -912,16 +925,16 @@ private:
             if (beat >= c.startBeat && beat < c.endBeat())
             {
                 h.clipId = c.id; h.isMidi = true; h.startBeat = c.startBeat;
-                h.nearRightEdge = x > c.endBeat() * view.pxPerBeat - 8;
-                h.nearLeftEdge = x < c.startBeat * view.pxPerBeat + 8 && c.lengthBeats * view.pxPerBeat > 24.0;
+                h.nearRightEdge = x > c.endBeat() * view.pxPerBeat - 10;
+                h.nearLeftEdge = x < c.startBeat * view.pxPerBeat + 10 && c.lengthBeats * view.pxPerBeat > 24.0;
             }
         for (auto& c : t.audioClips)
             if (beat >= c.startBeat && beat < c.startBeat + c.lengthBeats (bpm))
             {
                 const double len = c.lengthBeats (bpm);
                 h.clipId = c.id; h.isMidi = false; h.startBeat = c.startBeat;
-                h.nearRightEdge = x > (c.startBeat + len) * view.pxPerBeat - 8;
-                h.nearLeftEdge = x < c.startBeat * view.pxPerBeat + 8 && len * view.pxPerBeat > 24.0;
+                h.nearRightEdge = x > (c.startBeat + len) * view.pxPerBeat - 10;
+                h.nearLeftEdge = x < c.startBeat * view.pxPerBeat + 10 && len * view.pxPerBeat > 24.0;
                 h.nearRightEdge = h.nearRightEdge && ! h.nearLeftEdge;
             }
         return h;
