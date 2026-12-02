@@ -299,6 +299,14 @@ public:
                     g.fillRect (roundToInt ((bar * barLen + b * unit) * ppb) - scrollX, getHeight() - 5, 1, 5);
         }
 
+        if (engine.hasLoopRange())
+        {
+            const int lx0 = roundToInt (engine.loopStart.load() * ppb) - scrollX;
+            const int lx1 = roundToInt (engine.loopEnd.load() * ppb) - scrollX;
+            g.setColour (ui::kAccent.withAlpha (engine.loopOn.load() ? 0.55f : 0.25f));
+            g.fillRect (lx0, 0, jmax (1, lx1 - lx0), getHeight() - 12);
+        }
+
         const int px = roundToInt (engine.positionBeats.load() * ppb) - scrollX;
         g.setColour (ui::kRed);
         Path tri;
@@ -353,6 +361,18 @@ public:
                         g.fillRect (x0, (int) i * ui::kTrackH + 4, x1 - x0, ui::kTrackH - 8);
                     }
         }
+        if (engine.hasLoopRange())
+        {
+            const int lx0 = roundToInt (engine.loopStart.load() * ppb);
+            const int lx1 = roundToInt (engine.loopEnd.load() * ppb);
+            const bool on = engine.loopOn.load();
+            g.setColour (ui::kAccent.withAlpha (on ? 0.16f : 0.09f));
+            g.fillRect (lx0, 0, jmax (1, lx1 - lx0), getHeight());
+            g.setColour (ui::kAccent.withAlpha (on ? 0.9f : 0.5f));
+            g.fillRect (lx0, 0, 1, getHeight());
+            g.fillRect (lx1 - 1, 0, 1, getHeight());
+        }
+
         const int px = roundToInt (engine.positionBeats.load() * ppb);
         g.setColour (ui::kRed);
         g.fillRect (px, 0, 2, getHeight());
@@ -457,13 +477,19 @@ public:
     {
         grabKeyboardFocus();
         drag = {};
+        rangeActive = false;
+        rangeMoved = false;
         const auto hit = hitTest (e.x, e.y);
 
         if (hit.clipId == 0)
         {
             host.selectClip ({});
             if (e.mods.isPopupMenu()) { showEmptyMenu (e.x, e.y); return; }
-            engine.setPosition (ui::snapTo (e.x / view.pxPerBeat, e.mods.isShiftDown() ? 0.25 : engine.beatUnit()));
+            const double grid = e.mods.isShiftDown() ? 0.25 : engine.beatUnit();
+            engine.setPosition (ui::snapTo (e.x / view.pxPerBeat, grid));
+            rangeAnchor = jmax (0.0, ui::snapTo (e.x / view.pxPerBeat, grid));
+            rangeActive = true;
+            rangeMoved = false;
             return;
         }
 
@@ -491,6 +517,22 @@ public:
 
     void mouseDrag (const MouseEvent& e) override
     {
+        if (rangeActive)
+        {
+            // Dragging over empty space selects a section (used for looping).
+            if (! rangeMoved && std::abs (e.getDistanceFromDragStartX()) < 4) return;
+            rangeMoved = true;
+            const double grid = e.mods.isShiftDown() ? 0.25 : engine.beatUnit();
+            const double cur = jmax (0.0, ui::snapTo (e.x / view.pxPerBeat, grid));
+            const double a = jmin (rangeAnchor, cur), b = jmax (rangeAnchor, cur);
+            if (b - a > 1.0e-6)
+            {
+                engine.loopStart = a;
+                engine.loopEnd = b;
+                if (onRangeChanged) onRangeChanged();
+            }
+            return;
+        }
         if (drag.mode == Drag::None) return;
         const double beat = e.x / view.pxPerBeat;
         const double grid = e.mods.isShiftDown() ? 0.25 : engine.beatUnit();
@@ -636,6 +678,10 @@ public:
 
     void mouseUp (const MouseEvent&) override
     {
+        if (rangeActive && rangeMoved && engine.hasLoopRange())
+            engine.setPosition (engine.loopStart.load());       // playback starts at the beginning of the section
+        rangeActive = false;
+        rangeMoved = false;
         if (drag.mode != Drag::None && drag.moved) host.markDirty();
         drag = {};
         updateMouseCursor();
@@ -888,7 +934,12 @@ public:
         repaint();
     }
 
+    std::function<void()> onRangeChanged;
+
 private:
+    double rangeAnchor = 0.0;
+    bool rangeActive = false, rangeMoved = false;
+
     struct Hit
     {
         int trackIndex = -1;
@@ -973,9 +1024,18 @@ private:
                         && (cb.kind == ui::Clipboard::Kind::MidiClip) == (engine.tracks[(size_t) ti]->type == Track::Type::Instrument);
         PopupMenu m;
         m.addItem (1, "Paste here  (Ctrl+V pastes at the playhead)", ok);
+        m.addSeparator();
+        m.addItem (2, "Clear loop selection", engine.hasLoopRange());
         m.showMenuAsync ({}, [safe = SafePointer<LaneArea> (this), ti, beat] (int r)
         {
-            if (safe != nullptr && r == 1) safe->pasteClip (ti, beat);
+            if (safe == nullptr) return;
+            if (r == 1) safe->pasteClip (ti, beat);
+            else if (r == 2)
+            {
+                safe->engine.loopStart = 0.0;
+                safe->engine.loopEnd = 0.0;
+                if (safe->onRangeChanged) safe->onRangeChanged();
+            }
         });
     }
 
@@ -1067,6 +1127,8 @@ public:
         laneVP.setViewedComponent (&laneContent.container, false);
         laneVP.setScrollBarsShown (true, true);
 
+        laneContent.lanes.onRangeChanged = [this] { repaintRange(); };
+
         laneVP.onScroll = [this] (Point<int> p)
         {
             ruler.scrollX = p.x;
@@ -1117,6 +1179,7 @@ public:
     }
 
     void repaintLanes() { laneContent.lanes.repaint(); }
+    void repaintRange() { ruler.repaint(); laneContent.overlay.repaint(); }
     void repaintAll() { ruler.repaint(); laneContent.lanes.repaint(); }
     LaneArea& getLanes() { return laneContent.lanes; }
 

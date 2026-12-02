@@ -542,8 +542,18 @@ void Engine::audioDeviceIOCallbackWithContext (const float* const* in, int numIn
     int offset = 0;
     while (offset < numSamples)
     {
-        const int n = jmin (kMaxChunk, numSamples - offset);
+        int n = jmin (kMaxChunk, numSamples - offset);
         const int ni = jmin (numIn, 32);
+
+        // Looping: never run past the end of the loop region inside one chunk, so the jump back is sample-accurate.
+        const double loopS = loopStart.load(), loopE = loopEnd.load();
+        const bool looping = loopOn.load() && playing.load() && ! recording.load()
+                             && loopE - loopS > 1.0e-6 && positionBeats.load() < loopE;
+        if (looping)
+        {
+            const double bpsL = bpm.load() / 60.0 / sampleRate;
+            n = jmin (n, jmax (1, (int) std::ceil ((loopE - positionBeats.load()) / bpsL)));
+        }
         for (int c = 0; c < ni; ++c)
             inPtrs[c] = in[c] != nullptr ? in[c] + offset : silence.getReadPointer (0);
 
@@ -563,6 +573,16 @@ void Engine::audioDeviceIOCallbackWithContext (const float* const* in, int numIn
                 FloatVectorOperations::copy (d, masterBuf.getReadPointer (c), n);
             else
                 FloatVectorOperations::clear (d, n);
+        }
+        if (looping)
+        {
+            const double pos = positionBeats.load();
+            if (pos >= loopE - 1.0e-9)
+            {
+                positionBeats.store (loopS + (pos - loopE));
+                resetClick (loopS);
+                allNotesOffRequested = true;
+            }
         }
         offset += n;
     }
@@ -722,15 +742,15 @@ void Engine::processChunk (const float* const* in, int numIn, int n, bool live, 
 
         if (t.type == Track::Type::Instrument)
         {
-            if (isPlaying) gatherMidiFromClips (t, startBeat, endBeat, bps, n, trackMidi);
-            if (live && t.armed.load()) trackMidi.addEvents (liveMidi, 0, n, 0);
-            if (live && auditionId == t.id) trackMidi.addEvents (auditionMidi, 0, n, 0);
-            if (notesOff)
+            if (notesOff)       // first, so notes that start right at this block are not cut off again
                 for (int ch = 1; ch <= 16; ++ch)
                 {
                     trackMidi.addEvent (MidiMessage::allNotesOff (ch), 0);
                     trackMidi.addEvent (MidiMessage::allSoundOff (ch), 0);
                 }
+            if (isPlaying) gatherMidiFromClips (t, startBeat, endBeat, bps, n, trackMidi);
+            if (live && t.armed.load()) trackMidi.addEvents (liveMidi, 0, n, 0);
+            if (live && auditionId == t.id) trackMidi.addEvents (auditionMidi, 0, n, 0);
             if (t.instrument != nullptr) runPlugin (*t.instrument, trackMidi);
         }
         else

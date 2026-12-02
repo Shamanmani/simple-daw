@@ -32,6 +32,12 @@ public:
     std::atomic<double> positionBeats { 0.0 };
     std::atomic<double> recStartBeat { 0.0 };
 
+    // Loop region (in beats). The region is chosen by dragging in the track area; loopOn decides whether playback repeats it.
+    std::atomic<bool> loopOn { false };
+    std::atomic<double> loopStart { 0.0 };
+    std::atomic<double> loopEnd { 0.0 };
+    bool hasLoopRange() const { return loopEnd.load() - loopStart.load() > 1.0e-6; }
+
     void play();
     void stop();
     bool startRecording (String& error);

@@ -76,6 +76,12 @@ public:
         countInBtn.setToggleState (engine.countInOn.load(), dontSendNotification);
         countInBtn.setColour (TextButton::buttonOnColourId, ui::kAccent);
 
+        setupButton (loopBtn, "Loop", "Repeat the selected section (L). Select a section by dragging in the track area.",
+                     [this] { engine.loopOn = loopBtn.getToggleState(); arrangement.repaintRange(); });
+        loopBtn.setClickingTogglesState (true);
+        loopBtn.setToggleState (engine.loopOn.load(), dontSendNotification);
+        loopBtn.setColour (TextButton::buttonOnColourId, ui::kAccent);
+
         addAndMakeVisible (bpmCaption);
         bpmCaption.setText ("BPM", dontSendNotification);
         bpmCaption.setColour (Label::textColourId, ui::kDimText);
@@ -336,6 +342,13 @@ public:
         if (k == KeyPress::escapeKey) { stopTransport(); return true; }
         if (k == KeyPress::homeKey) { engine.setPosition (0.0); return true; }
         if (k == KeyPress ('r')) { toggleRecord(); return true; }
+        if (k == KeyPress ('l'))
+        {
+            engine.loopOn = ! engine.loopOn.load();
+            loopBtn.setToggleState (engine.loopOn.load(), dontSendNotification);
+            arrangement.repaintRange();
+            return true;
+        }
         if (k == KeyPress ('s', ctrl, 0)) { saveProject(); return true; }
         if (k == KeyPress ('o', ctrl, 0)) { openProject(); return true; }
         if (k == KeyPress ('n', ctrl, 0)) { newProject(); return true; }
@@ -740,6 +753,7 @@ public:
         left (recBtn, 70);
         left (metroBtn, 56);
         left (countInBtn, 76);
+        left (loopBtn, 52);
         left (bpmCaption, 34);
         left (bpmLabel, 58);
         left (sigBtn, 52);
@@ -880,7 +894,7 @@ private:
     ApplicationProperties& props;
     TooltipWindow tooltipWindow { this, 500 };
 
-    TextButton fileBtn, rewindBtn, playBtn, stopBtn, recBtn, metroBtn, countInBtn, sigBtn;
+    TextButton fileBtn, rewindBtn, playBtn, stopBtn, recBtn, metroBtn, countInBtn, loopBtn, sigBtn;
     TextButton addAudioBtn, addInstrBtn, settingsBtn, pluginsBtn, exportBtn;
     Label bpmCaption, bpmLabel, posLabel, midiLabel;
     TextButton panicBtn;
