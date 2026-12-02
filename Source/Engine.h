@@ -51,15 +51,78 @@ public:
     {
         void handleIncomingMidiMessage (MidiInput* source, const MidiMessage& m) override
         {
-            if (m.isActiveSense() || m.isMidiClock()) return;
+            const double now = Time::getMillisecondCounterHiRes();
+
+            if (m.isMidiClock())        // 24 per quarter note: follow it to learn the keyboard's tempo
+            {
+                const ScopedLock sl (cs);
+                const double d = now - lastClockMs;
+                if (lastClockMs > 0.0 && d > 1.0 && d < 200.0)
+                    avgTickMs = avgTickMs <= 0.0 ? d : avgTickMs * 0.97 + d * 0.03;
+                else
+                    avgTickMs = 0.0;
+                lastClockMs = now;
+                clockStamp = Time::getMillisecondCounter();
+                if (avgTickMs > 0.0) clockBpm = 60000.0 / (avgTickMs * 24.0);
+                return;
+            }
+            if (m.isActiveSense()) return;
+
+            int key = -1;               // what a "button" looks like: a note-on, or a controller sent with a value > 0
+            if (m.isNoteOn()) key = m.getNoteNumber();
+            else if (m.isController() && m.getControllerValue() > 0) key = 1000 + m.getControllerNumber();
+
+            if (key >= 0)
+            {
+                if (learning.load())
+                {
+                    tapKey = key;
+                    learning = false;
+                    learnedStamp = Time::getMillisecondCounter();
+                }
+                else if (key == tapKey.load())
+                {
+                    const ScopedLock sl (cs);
+                    taps.push_back (now);
+                }
+            }
+
             const ScopedLock sl (cs);
             device = source != nullptr ? source->getName() : String ("?");
             text = m.getDescription();
             stamp = Time::getMillisecondCounter();
         }
-        CriticalSection cs;
+
+        std::vector<double> takeTaps()
+        {
+            const ScopedLock sl (cs);
+            auto t = std::move (taps);
+            taps.clear();
+            return t;
+        }
+
+        double getClockBpm (uint32 maxAgeMs) const
+        {
+            const ScopedLock sl (cs);
+            return (clockStamp != 0 && Time::getMillisecondCounter() - clockStamp < maxAgeMs) ? clockBpm : 0.0;
+        }
+
+        static String describeKey (int key)
+        {
+            if (key < 0) return "none";
+            return key >= 1000 ? "CC " + String (key - 1000) : "Note " + String (key);
+        }
+
+        mutable CriticalSection cs;
         String device, text;
         uint32 stamp = 0;
+        std::vector<double> taps;
+        double lastClockMs = 0.0, avgTickMs = 0.0, clockBpm = 0.0;
+        uint32 clockStamp = 0;
+
+        std::atomic<int> tapKey { -1 };           // the keyboard button used as TAP TEMPO (-1 = none)
+        std::atomic<bool> learning { false };
+        std::atomic<uint32> learnedStamp { 0 };
     } midiSniffer;
 
     // ---- audio / MIDI devices ----

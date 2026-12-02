@@ -94,15 +94,18 @@ public:
         bpmLabel.setColour (Label::backgroundColourId, Colours::black.withAlpha (0.35f));
         bpmLabel.setColour (Label::textColourId, ui::kText);
         bpmLabel.setTooltip ("Tempo (double-click to edit)");
-        bpmLabel.onTextChange = [this]
+        bpmLabel.onTextChange = [this] { applyBpm (bpmLabel.getText().getDoubleValue()); };
+
+        addAndMakeVisible (tapBtn);
+        tapBtn.setButtonText ("Tap");
+        tapBtn.setTooltip ("Tap the tempo (T). Right-click to use a button on your MIDI keyboard for this.");
+        tapBtn.onClick = [this] { registerTap (Time::getMillisecondCounterHiRes()); };
+        tapBtn.onRightClick = [this] { showTapMenu(); };
+        if (auto* us = props.getUserSettings())
         {
-            const double v = jlimit (30.0, 300.0, bpmLabel.getText().getDoubleValue());
-            engine.bpm = v;
-            bpmLabel.setText (String (v, 1), dontSendNotification);
-            markDirty();
-            contentChanged();
-            arrangement.repaintLanes();
-        };
+            engine.midiSniffer.tapKey = us->getIntValue ("tapKey", -1);
+            followClock = us->getBoolValue ("followClock", false);
+        }
 
         setupButton (sigBtn, signatureText(), "Time signature (beats per bar)", [this] { showSignatureMenu(); });
 
@@ -339,7 +342,13 @@ public:
     {
         const auto ctrl = ModifierKeys::ctrlModifier;
         if (k == KeyPress::spaceKey) { togglePlay(); return true; }
-        if (k == KeyPress::escapeKey) { stopTransport(); return true; }
+        if (k == KeyPress::escapeKey)
+        {
+            if (engine.midiSniffer.learning.load()) { engine.midiSniffer.learning = false; return true; }
+            stopTransport();
+            return true;
+        }
+        if (k == KeyPress ('t')) { registerTap (Time::getMillisecondCounterHiRes()); return true; }
         if (k == KeyPress::homeKey) { engine.setPosition (0.0); return true; }
         if (k == KeyPress ('r')) { toggleRecord(); return true; }
         if (k == KeyPress ('l'))
@@ -612,10 +621,74 @@ public:
         confirmDiscard ([] { JUCEApplication::getInstance()->quit(); });
     }
 
+    // ---- tempo from taps / keyboard ---------------------------------------------------
+    void applyBpm (double v)
+    {
+        v = jlimit (30.0, 300.0, v);
+        engine.bpm = v;
+        bpmLabel.setText (String (v, 1), dontSendNotification);
+        markDirty();
+        contentChanged();
+        arrangement.repaintLanes();
+    }
+
+    void registerTap (double nowMs)
+    {
+        if (! tapTimes.empty() && nowMs - tapTimes.back() > 2500.0) tapTimes.clear();
+        tapTimes.push_back (nowMs);
+        if (tapTimes.size() > 6) tapTimes.erase (tapTimes.begin());
+        if (tapTimes.size() < 2) return;
+        const double avg = (tapTimes.back() - tapTimes.front()) / (double) (tapTimes.size() - 1);
+        if (avg > 0.0) applyBpm (std::round (60000.0 / avg * 10.0) / 10.0);
+    }
+
+    void showTapMenu()
+    {
+        PopupMenu m;
+        m.addItem (1, "Use a button on my MIDI keyboard as TAP TEMPO...  (then press it)");
+        m.addItem (2, "Forget the keyboard button  (now: " + Engine::MidiSniffer::describeKey (engine.midiSniffer.tapKey.load()) + ")",
+                   engine.midiSniffer.tapKey.load() >= 0);
+        m.addSeparator();
+        m.addItem (3, "Follow the tempo (MIDI clock) sent by the keyboard", true, followClock);
+        SafePointer<MainComponent> safe (this);
+        m.showMenuAsync ({}, [safe] (int r)
+        {
+            if (safe == nullptr) return;
+            auto& sn = safe->engine.midiSniffer;
+            if (r == 1) { sn.learnedStamp = 0; sn.learning = true; }
+            else if (r == 2) { sn.tapKey = -1; safe->saveSettings(); }
+            else if (r == 3) { safe->followClock = ! safe->followClock; safe->saveSettings(); }
+        });
+    }
+
+    void pollTempoInput()
+    {
+        auto& sn = engine.midiSniffer;
+        for (const double t : sn.takeTaps()) registerTap (t);
+
+        if (sn.learnedStamp.load() != 0 && ! sn.learning.load() && sn.learnedStamp.load() != lastLearnedStamp)
+        {
+            lastLearnedStamp = sn.learnedStamp.load();
+            saveSettings();
+        }
+
+        if (followClock && ! engine.recording.load())
+        {
+            const double kb = sn.getClockBpm (1000);
+            if (kb >= 30.0 && kb <= 300.0)
+            {
+                const double rounded = std::round (kb * 2.0) / 2.0;       // steady, half-BPM steps
+                if (std::abs (rounded - engine.bpm.load()) >= 0.5) applyBpm (rounded);
+            }
+        }
+    }
+
     void saveSettings()
     {
         auto* us = props.getUserSettings();
         if (us == nullptr) return;
+        us->setValue ("tapKey", engine.midiSniffer.tapKey.load());
+        us->setValue ("followClock", followClock);
         if (auto xml = engine.deviceManager.createStateXml()) us->setValue ("audioDeviceState", xml.get());
         if (auto xml = engine.knownPlugins.createXml()) us->setValue ("knownPlugins", xml.get());
         us->saveIfNeeded();
@@ -756,6 +829,7 @@ public:
         left (loopBtn, 52);
         left (bpmCaption, 34);
         left (bpmLabel, 58);
+        left (tapBtn, 44);
         left (sigBtn, 52);
         posLabel.setBounds (bar.removeFromLeft (jmin (240, bar.getWidth())));
 
@@ -836,6 +910,14 @@ private:
         String shown = midiInputsText;
         if (stamp != 0 && age < 6000)
             shown += "      Last message: " + device + " - " + text;
+        if (const double kb = engine.midiSniffer.getClockBpm (1000); kb > 0.0)
+            shown += "      Keyboard clock: " + String (kb, 1) + " BPM";
+        const uint32 learned = engine.midiSniffer.learnedStamp.load();
+        if (engine.midiSniffer.learning.load())
+            shown = "Press the TAP TEMPO button on your MIDI keyboard now...   (Esc to cancel)";
+        else if (learned != 0 && Time::getMillisecondCounter() - learned < 6000)
+            shown = "Keyboard button learned: " + Engine::MidiSniffer::describeKey (engine.midiSniffer.tapKey.load())
+                    + "  - every press now taps the tempo.";
         if (lit != midiLit || force || shown != midiLabel.getText())
         {
             const bool ledChanged = lit != midiLit;
@@ -874,6 +956,7 @@ private:
     {
         engine.pollMidiRecording();
         if (++tick % 60 == 0) { engine.pollMidiDevices(); refreshMidiInputsText(); }
+        pollTempoInput();
         updateMidiActivity();
 
         const double pos = engine.positionBeats.load();
@@ -895,6 +978,18 @@ private:
     TooltipWindow tooltipWindow { this, 500 };
 
     TextButton fileBtn, rewindBtn, playBtn, stopBtn, recBtn, metroBtn, countInBtn, loopBtn, sigBtn;
+    struct TapButton : public TextButton
+    {
+        void mouseDown (const MouseEvent& e) override
+        {
+            if (e.mods.isPopupMenu()) { if (onRightClick) onRightClick(); return; }
+            TextButton::mouseDown (e);
+        }
+        std::function<void()> onRightClick;
+    } tapBtn;
+    std::vector<double> tapTimes;
+    bool followClock = false;
+    uint32 lastLearnedStamp = 0;
     TextButton addAudioBtn, addInstrBtn, settingsBtn, pluginsBtn, exportBtn;
     Label bpmCaption, bpmLabel, posLabel, midiLabel;
     TextButton panicBtn;
