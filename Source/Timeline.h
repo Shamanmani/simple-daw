@@ -277,13 +277,16 @@ public:
         const double ppb = view.pxPerBeat;
         const double firstBeat = scrollX / ppb;
         const double lastBeat = (scrollX + getWidth()) / ppb;
+        const double barLen = engine.beatsPerBar();
+        const double unit = engine.beatUnit();
+        const int num = engine.sigNum.load();
         int barStep = 1;
-        while (barStep * 4 * ppb < 64) barStep *= 2;
+        while (barStep * barLen * ppb < 64) barStep *= 2;
 
         g.setFont (12.0f);
-        for (int bar = (int) std::floor (firstBeat / 4.0); bar <= (int) std::ceil (lastBeat / 4.0); ++bar)
+        for (int bar = (int) std::floor (firstBeat / barLen); bar <= (int) std::ceil (lastBeat / barLen); ++bar)
         {
-            const int x = roundToInt (bar * 4.0 * ppb) - scrollX;
+            const int x = roundToInt (bar * barLen * ppb) - scrollX;
             g.setColour (ui::kDimText.withAlpha (0.8f));
             g.fillRect (x, getHeight() - 10, 1, 10);
             if (bar >= 0 && bar % barStep == 0)
@@ -291,9 +294,9 @@ public:
                 g.setColour (ui::kText);
                 g.drawText (String (bar + 1), x + 4, 2, 60, 14, Justification::centredLeft);
             }
-            if (ppb >= 20.0)
-                for (int b = 1; b < 4; ++b)
-                    g.fillRect (roundToInt ((bar * 4.0 + b) * ppb) - scrollX, getHeight() - 5, 1, 5);
+            if (ppb * unit >= 20.0)
+                for (int b = 1; b < num; ++b)
+                    g.fillRect (roundToInt ((bar * barLen + b * unit) * ppb) - scrollX, getHeight() - 5, 1, 5);
         }
 
         const int px = roundToInt (engine.positionBeats.load() * ppb) - scrollX;
@@ -316,7 +319,7 @@ private:
     void setFromMouse (const MouseEvent& e)
     {
         const double beat = (e.x + scrollX) / view.pxPerBeat;
-        engine.setPosition (ui::snapTo (beat, e.mods.isShiftDown() ? 0.25 : 1.0));
+        engine.setPosition (ui::snapTo (beat, e.mods.isShiftDown() ? 0.25 : engine.beatUnit()));
         repaint();
     }
 
@@ -402,14 +405,16 @@ public:
         }
 
         // grid
-        const int b0 = (int) std::floor (cb.getX() / ppb);
-        const int b1 = (int) std::ceil (cb.getRight() / ppb);
+        const double unit = engine.beatUnit();
+        const int num = jmax (1, engine.sigNum.load());
+        const int b0 = (int) std::floor (cb.getX() / (ppb * unit));
+        const int b1 = (int) std::ceil (cb.getRight() / (ppb * unit));
         for (int b = jmax (0, b0); b <= b1; ++b)
         {
-            const bool bar = (b % 4) == 0;
-            if (! bar && ppb < 14.0) continue;
+            const bool bar = (b % num) == 0;
+            if (! bar && ppb * unit < 14.0) continue;
             g.setColour (Colours::white.withAlpha (bar ? 0.10f : 0.04f));
-            g.fillRect (roundToInt (b * ppb), cb.getY(), 1, cb.getHeight());
+            g.fillRect (roundToInt (b * unit * ppb), cb.getY(), 1, cb.getHeight());
         }
         for (int i = 0; i <= numTracks; ++i)
         {
@@ -457,8 +462,8 @@ public:
         if (hit.clipId == 0)
         {
             host.selectClip ({});
-            if (e.mods.isPopupMenu()) return;
-            engine.setPosition (ui::snapTo (e.x / view.pxPerBeat, e.mods.isShiftDown() ? 0.25 : 1.0));
+            if (e.mods.isPopupMenu()) { showEmptyMenu (e.x, e.y); return; }
+            engine.setPosition (ui::snapTo (e.x / view.pxPerBeat, e.mods.isShiftDown() ? 0.25 : engine.beatUnit()));
             return;
         }
 
@@ -473,8 +478,14 @@ public:
         drag.trackIndex = hit.trackIndex;
         drag.clipId = hit.clipId;
         drag.isMidi = hit.isMidi;
-        drag.mode = (hit.nearRightEdge && hit.isMidi) ? Drag::ResizeMidi : Drag::Move;
+        drag.mode = hit.nearLeftEdge ? Drag::TrimLeft : (hit.nearRightEdge ? Drag::TrimRight : Drag::Move);
         drag.grabOffset = e.x / view.pxPerBeat - hit.startBeat;
+        if (drag.mode == Drag::TrimLeft)
+        {
+            auto* t = engine.tracks[(size_t) hit.trackIndex].get();
+            for (auto& c : t->midiClips)  if (c.id == hit.clipId) drag.origMidi = c;
+            for (auto& c : t->audioClips) if (c.id == hit.clipId) drag.origAudio = c;
+        }
         repaint();
     }
 
@@ -482,7 +493,7 @@ public:
     {
         if (drag.mode == Drag::None) return;
         const double beat = e.x / view.pxPerBeat;
-        const double grid = e.mods.isShiftDown() ? 0.25 : 1.0;
+        const double grid = e.mods.isShiftDown() ? 0.25 : engine.beatUnit();
 
         if (drag.mode == Drag::Move)
         {
@@ -532,17 +543,83 @@ public:
                 for (auto& c : src->audioClips) if (c.id == drag.clipId) c.startBeat = newStart;
             }
         }
-        else if (drag.mode == Drag::ResizeMidi)
+        else if (drag.mode == Drag::TrimRight)
         {
             auto* t = engine.tracks[(size_t) drag.trackIndex].get();
+            const double bpm = engine.bpm.load();
+            const double minLen = engine.beatUnit();
             const ScopedLock sl (engine.lock);
-            for (auto& c : t->midiClips)
-                if (c.id == drag.clipId)
-                    c.lengthBeats = jmax (1.0, ui::snapTo (beat, grid) - c.startBeat);
+            if (drag.isMidi)
+            {
+                for (auto& c : t->midiClips)
+                    if (c.id == drag.clipId)
+                        c.lengthBeats = jmax (minLen, ui::snapTo (beat, grid) - c.startBeat);
+            }
+            else
+            {
+                for (auto& c : t->audioClips)
+                    if (c.id == drag.clipId && c.data != nullptr)
+                    {
+                        const double wanted = jmax (minLen, ui::snapTo (beat, grid) - c.startBeat);
+                        const int maxSamples = c.data->getNumSamples() - c.offsetSamples;
+                        c.lengthSamples = jlimit (64, jmax (64, maxSamples), (int) std::round (wanted * 60.0 / bpm * c.sampleRate));
+                    }
+            }
+        }
+        else if (drag.mode == Drag::TrimLeft)
+        {
+            auto* t = engine.tracks[(size_t) drag.trackIndex].get();
+            const double bpm = engine.bpm.load();
+            const double minLen = engine.beatUnit();
+            const ScopedLock sl (engine.lock);
+            if (drag.isMidi)
+            {
+                const auto& o = drag.origMidi;
+                const double newStart = jlimit (0.0, o.endBeat() - minLen, ui::snapTo (beat, grid));
+                const double delta = newStart - o.startBeat;
+                for (auto& c : t->midiClips)
+                    if (c.id == drag.clipId)
+                    {
+                        c.startBeat = newStart;
+                        c.lengthBeats = o.lengthBeats - delta;
+                        c.notes.clear();
+                        for (auto n : o.notes)
+                        {
+                            n.start -= delta;
+                            if (n.start + n.length <= 0.0) continue;       // entirely before the new start
+                            if (n.start < 0.0) { n.length += n.start; n.start = 0.0; }
+                            c.notes.push_back (n);
+                        }
+                    }
+            }
+            else
+            {
+                const auto& o = drag.origAudio;
+                const int minSamples = 64;
+                const double wantedDelta = ui::snapTo (beat, grid) - o.startBeat;
+                int deltaSamples = (int) std::round (wantedDelta * 60.0 / bpm * o.sampleRate);
+                deltaSamples = jlimit (-o.offsetSamples, jmax (-o.offsetSamples, o.lengthSamples - minSamples), deltaSamples);
+                if (o.startBeat + deltaSamples / o.sampleRate * bpm / 60.0 < 0.0)
+                    deltaSamples = (int) std::ceil (-o.startBeat * 60.0 / bpm * o.sampleRate);
+                for (auto& c : t->audioClips)
+                    if (c.id == drag.clipId)
+                    {
+                        c.startBeat = o.startBeat + deltaSamples / o.sampleRate * bpm / 60.0;
+                        c.offsetSamples = o.offsetSamples + deltaSamples;
+                        c.lengthSamples = o.lengthSamples - deltaSamples;
+                    }
+            }
         }
         drag.moved = true;
         host.contentChanged();
         repaint();
+    }
+
+    void mouseMove (const MouseEvent& e) override
+    {
+        const auto h = hitTest (e.x, e.y);
+        setMouseCursor (h.clipId != 0 && (h.nearLeftEdge || h.nearRightEdge) ? MouseCursor::LeftRightResizeCursor
+                                                                             : MouseCursor::NormalCursor);
     }
 
     void mouseUp (const MouseEvent&) override
@@ -562,8 +639,9 @@ public:
         MidiClip c;
         c.id = engine.nextId();
         c.name = t->name;
-        c.startBeat = std::floor (e.x / view.pxPerBeat / 4.0) * 4.0;
-        c.lengthBeats = 4.0;
+        const double barLen = engine.beatsPerBar();
+        c.startBeat = std::floor (e.x / view.pxPerBeat / barLen) * barLen;
+        c.lengthBeats = barLen;
         {
             const ScopedLock sl (engine.lock);
             t->midiClips.push_back (c);
@@ -591,7 +669,88 @@ public:
         if (k == KeyPress::deleteKey || k == KeyPress::backspaceKey) { deleteSelected(); return true; }
         if (k == KeyPress ('s')) { splitSelected(); return true; }
         if (k == KeyPress ('d', ModifierKeys::ctrlModifier, 0)) { duplicateSelected(); return true; }
+        if (k == KeyPress ('c', ModifierKeys::ctrlModifier, 0)) { copySelected (false); return true; }
+        if (k == KeyPress ('x', ModifierKeys::ctrlModifier, 0)) { copySelected (true); return true; }
+        if (k == KeyPress ('v', ModifierKeys::ctrlModifier, 0)) { pasteClip (-1, engine.positionBeats.load()); return true; }
         return false;
+    }
+
+    // ---- clipboard -------------------------------------------------------------
+    void copySelected (bool cut)
+    {
+        const auto sel = host.getSelection();
+        if (! sel.valid()) return;
+        auto* t = engine.findTrack (sel.trackId);
+        if (t == nullptr) return;
+        auto& cb = ui::clipboard();
+        bool found = false;
+        if (sel.isMidi)
+        {
+            for (auto& c : t->midiClips)
+                if (c.id == sel.clipId) { cb.midi = c; cb.kind = ui::Clipboard::Kind::MidiClip; found = true; }
+        }
+        else
+        {
+            for (auto& c : t->audioClips)
+                if (c.id == sel.clipId) { cb.audio = c; cb.kind = ui::Clipboard::Kind::AudioClip; found = true; }
+        }
+        if (! found) return;
+        cb.sourceTrackId = sel.trackId;
+        if (cut) deleteSelected();
+    }
+
+    // trackIndex < 0: use the selected track, else the track the clip came from, else the first matching track.
+    void pasteClip (int trackIndex, double atBeat)
+    {
+        auto& cb = ui::clipboard();
+        if (cb.kind == ui::Clipboard::Kind::None) return;
+        const bool wantMidi = cb.kind == ui::Clipboard::Kind::MidiClip;
+        const auto type = wantMidi ? Track::Type::Instrument : Track::Type::Audio;
+
+        Track* target = nullptr;
+        if (trackIndex >= 0 && trackIndex < (int) engine.tracks.size())
+        {
+            target = engine.tracks[(size_t) trackIndex].get();
+            if (target->type != type) return;
+        }
+        else
+        {
+            if (auto* st = engine.findTrack (host.getSelection().trackId); st != nullptr && st->type == type) target = st;
+            if (target == nullptr)
+                if (auto* src = engine.findTrack (cb.sourceTrackId); src != nullptr && src->type == type) target = src;
+            if (target == nullptr)
+                for (auto& t : engine.tracks) if (t->type == type) { target = t.get(); break; }
+        }
+        if (target == nullptr) return;
+
+        const double pos = jmax (0.0, atBeat);
+        ui::Selection ns;
+        ns.trackId = target->id;
+        ns.isMidi = wantMidi;
+        {
+            const ScopedLock sl (engine.lock);
+            if (wantMidi)
+            {
+                MidiClip c = cb.midi;
+                c.id = engine.nextId();
+                c.startBeat = pos;
+                for (auto& n : c.notes) n.id = engine.nextId();
+                ns.clipId = c.id;
+                target->midiClips.push_back (std::move (c));
+            }
+            else
+            {
+                AudioClip c = cb.audio;
+                c.id = engine.nextId();
+                c.startBeat = pos;
+                ns.clipId = c.id;
+                target->audioClips.push_back (std::move (c));
+            }
+        }
+        host.selectClip (ns);
+        host.markDirty();
+        host.contentChanged();
+        repaint();
     }
 
     void deleteSelected()
@@ -723,13 +882,16 @@ private:
         int clipId = 0;
         bool isMidi = false;
         bool nearRightEdge = false;
+        bool nearLeftEdge = false;
         double startBeat = 0.0;
     };
 
     struct Drag
     {
-        enum Mode { None, Move, ResizeMidi };
+        enum Mode { None, Move, TrimRight, TrimLeft };
         Mode mode = None;
+        MidiClip origMidi;       // snapshot taken when a trim starts, so a drag never loses data
+        AudioClip origAudio;
         int trackIndex = 0;
         int clipId = 0;
         bool isMidi = false;
@@ -751,11 +913,16 @@ private:
             {
                 h.clipId = c.id; h.isMidi = true; h.startBeat = c.startBeat;
                 h.nearRightEdge = x > c.endBeat() * view.pxPerBeat - 8;
+                h.nearLeftEdge = x < c.startBeat * view.pxPerBeat + 8 && c.lengthBeats * view.pxPerBeat > 24.0;
             }
         for (auto& c : t.audioClips)
             if (beat >= c.startBeat && beat < c.startBeat + c.lengthBeats (bpm))
             {
+                const double len = c.lengthBeats (bpm);
                 h.clipId = c.id; h.isMidi = false; h.startBeat = c.startBeat;
+                h.nearRightEdge = x > (c.startBeat + len) * view.pxPerBeat - 8;
+                h.nearLeftEdge = x < c.startBeat * view.pxPerBeat + 8 && len * view.pxPerBeat > 24.0;
+                h.nearRightEdge = h.nearRightEdge && ! h.nearLeftEdge;
             }
         return h;
     }
@@ -765,6 +932,11 @@ private:
         PopupMenu m;
         m.addItem (1, "Split at playhead  (S)");
         m.addItem (2, "Duplicate  (Ctrl+D)");
+        m.addSeparator();
+        m.addItem (4, "Copy  (Ctrl+C)");
+        m.addItem (5, "Cut  (Ctrl+X)");
+        m.addItem (6, "Paste at playhead  (Ctrl+V)", ui::clipboard().kind != ui::Clipboard::Kind::None);
+        m.addSeparator();
         m.addItem (3, "Delete  (Del)");
         m.showMenuAsync ({}, [safe = SafePointer<LaneArea> (this)] (int r)
         {
@@ -772,6 +944,25 @@ private:
             if (r == 1) safe->splitSelected();
             else if (r == 2) safe->duplicateSelected();
             else if (r == 3) safe->deleteSelected();
+            else if (r == 4) safe->copySelected (false);
+            else if (r == 5) safe->copySelected (true);
+            else if (r == 6) safe->pasteClip (-1, safe->engine.positionBeats.load());
+        });
+    }
+
+    void showEmptyMenu (int x, int y)
+    {
+        const int ti = y / ui::kTrackH;
+        if (! isPositiveAndBelow (ti, (int) engine.tracks.size())) return;
+        const double beat = ui::snapTo (x / view.pxPerBeat, engine.beatUnit());
+        auto& cb = ui::clipboard();
+        const bool ok = cb.kind != ui::Clipboard::Kind::None
+                        && (cb.kind == ui::Clipboard::Kind::MidiClip) == (engine.tracks[(size_t) ti]->type == Track::Type::Instrument);
+        PopupMenu m;
+        m.addItem (1, "Paste here  (Ctrl+V pastes at the playhead)", ok);
+        m.showMenuAsync ({}, [safe = SafePointer<LaneArea> (this), ti, beat] (int r)
+        {
+            if (safe != nullptr && r == 1) safe->pasteClip (ti, beat);
         });
     }
 
@@ -913,6 +1104,7 @@ public:
     }
 
     void repaintLanes() { laneContent.lanes.repaint(); }
+    void repaintAll() { ruler.repaint(); laneContent.lanes.repaint(); }
     LaneArea& getLanes() { return laneContent.lanes; }
 
     void updatePlayhead()

@@ -250,9 +250,10 @@ void Engine::resolveInput (const Track& t, int numInputs, int& first, int& num) 
 // Transport
 void Engine::resetClick (double beat)
 {
-    const double fl = std::floor (beat);
+    const double pos = beat / beatUnit();
+    const double fl = std::floor (pos);
     const int64 idx = (int64) fl;
-    clickLastBeat.store (std::abs (beat - fl) < 1.0e-9 ? idx - 1 : idx);
+    clickLastBeat.store (std::abs (pos - fl) < 1.0e-9 ? idx - 1 : idx);
 }
 
 void Engine::play()
@@ -349,7 +350,7 @@ bool Engine::startRecording (String& error)
     const double start = positionBeats.load();
     recStartBeat = start;
     playStartBeat = start;
-    const double from = countInOn.load() ? start - 4.0 : start;
+    const double from = countInOn.load() ? start - beatsPerBar() : start;
     positionBeats = from;
     resetClick (from);
     allNotesOffRequested = true;
@@ -435,7 +436,8 @@ void Engine::finishRecording()
     if (! tooShort && ! recMidiTracks.empty() && ! recEvents.empty())
     {
         const double outLatBeats = outLat * bpm.load() / 60.0 / sampleRate;
-        const double clipStart = std::floor (startPos / 4.0) * 4.0;
+        const double barLen = beatsPerBar();
+        const double clipStart = std::floor (startPos / barLen) * barLen;
 
         std::vector<Note> notes;
         int pending[128];
@@ -473,7 +475,7 @@ void Engine::finishRecording()
 
         if (! notes.empty())
         {
-            const double clipLen = jmax (4.0, std::ceil (maxEnd / 4.0) * 4.0);
+            const double clipLen = jmax (barLen, std::ceil (maxEnd / barLen) * barLen);
             const ScopedLock sl (lock);
             for (int id : recMidiTracks)
                 if (auto* t = findTrack (id))
@@ -623,14 +625,19 @@ void Engine::addClick (float* l, float* r, double startBeat, double bps, int n)
 {
     const int clickLen = (int) (0.03 * sampleRate);
     int64 last = clickLastBeat.load();
+    const double unit = beatUnit();
+    const int num = jmax (1, sigNum.load());
+    // In compound time (6/8, 9/8, 12/8) the main pulses fall every three clicks.
+    const bool compound = sigDen.load() == 8 && num > 3 && num % 3 == 0;
     for (int i = 0; i < n; ++i)
     {
-        const int64 idx = (int64) std::floor (startBeat + i * bps);
+        const int64 idx = (int64) std::floor ((startBeat + i * bps) / unit);
         if (idx != last)
         {
             last = idx;
             clickSample = 0;
-            clickFreq = (((idx % 4) + 4) % 4 == 0) ? 1600.0f : 1100.0f;
+            const int inBar = (int) (((idx % num) + num) % num);
+            clickFreq = inBar == 0 ? 1600.0f : (compound && inBar % 3 == 0 ? 1300.0f : 1100.0f);
         }
         if (clickSample >= 0)
         {
@@ -875,6 +882,8 @@ bool Engine::saveProject (const File& file, String& error)
     XmlElement root ("SIMPLEDAW");
     root.setAttribute ("version", 1);
     root.setAttribute ("bpm", bpm.load());
+    root.setAttribute ("sigNum", sigNum.load());
+    root.setAttribute ("sigDen", sigDen.load());
     root.setAttribute ("master", (double) masterGain.load());
 
     const File audioDir = file.getSiblingFile (file.getFileNameWithoutExtension() + "_audio");
@@ -1057,6 +1066,11 @@ bool Engine::loadProject (const File& file, String& warnings)
 
     clearProject();
     bpm = root->getDoubleAttribute ("bpm", 120.0);
+    sigNum = jlimit (1, 32, root->getIntAttribute ("sigNum", 4));
+    {
+        const int d = root->getIntAttribute ("sigDen", 4);
+        sigDen = (d == 2 || d == 4 || d == 8 || d == 16) ? d : 4;
+    }
     masterGain = (float) root->getDoubleAttribute ("master", 0.9);
     {
         const ScopedLock sl (lock);

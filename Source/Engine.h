@@ -15,6 +15,11 @@ public:
     CriticalSection lock;
     std::vector<std::unique_ptr<Track>> tracks;
     std::atomic<double> bpm { 120.0 };
+    std::atomic<int> sigNum { 4 };     // time signature numerator (beats per bar)
+    std::atomic<int> sigDen { 4 };     // time signature denominator: 2, 4, 8 or 16
+    // Positions are always stored in quarter notes. These convert the signature to that unit.
+    double beatsPerBar() const { return sigNum.load() * 4.0 / sigDen.load(); }
+    double beatUnit() const    { return 4.0 / sigDen.load(); }   // length of one metronome click
     std::atomic<float> masterGain { 0.9f };
     std::atomic<float> masterMeter { 0.0f };
     int nextId() { return ++idCounter; }

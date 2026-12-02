@@ -96,6 +96,8 @@ public:
             arrangement.repaintLanes();
         };
 
+        setupButton (sigBtn, signatureText(), "Time signature (beats per bar)", [this] { showSignatureMenu(); });
+
         addAndMakeVisible (posLabel);
         posLabel.setFont (Font (FontOptions (15.0f, Font::bold)));
         posLabel.setColour (Label::textColourId, ui::kText);
@@ -243,6 +245,56 @@ public:
     void closePianoRoll() override { showRoll (false); }
 
     // ---- transport ------------------------------------------------------------
+    String signatureText() const { return String (engine.sigNum.load()) + "/" + String (engine.sigDen.load()); }
+
+    void showSignatureMenu()
+    {
+        struct Sig { int num, den; };
+        static const Sig common[] = { { 2, 4 }, { 3, 4 }, { 4, 4 }, { 5, 4 }, { 6, 4 }, { 7, 4 },
+                                      { 3, 8 }, { 6, 8 }, { 7, 8 }, { 9, 8 }, { 12, 8 }, { 2, 2 }, { 3, 2 } };
+        PopupMenu m;
+        int id = 1;
+        for (auto& s : common)
+            m.addItem (id++, String (s.num) + "/" + String (s.den), true,
+                       s.num == engine.sigNum.load() && s.den == engine.sigDen.load());
+        m.addSeparator();
+        m.addItem (1000, "Custom...");
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&sigBtn),
+                         [this, safe = SafePointer<MainComponent> (this)] (int r)
+        {
+            if (safe == nullptr || r <= 0) return;
+            if (r == 1000) { askCustomSignature(); return; }
+            if (r <= (int) (sizeof (common) / sizeof (common[0])))
+                setSignature (common[r - 1].num, common[r - 1].den);
+        });
+    }
+
+    void askCustomSignature()
+    {
+        auto* w = new AlertWindow ("Time signature", "Beats per bar (1-32) and note value (2, 4, 8 or 16):", MessageBoxIconType::NoIcon);
+        w->addTextEditor ("num", String (engine.sigNum.load()), "Beats per bar");
+        w->addTextEditor ("den", String (engine.sigDen.load()), "Note value");
+        w->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
+        w->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+        w->enterModalState (true, ModalCallbackFunction::create ([this, safe = SafePointer<MainComponent> (this), w] (int result)
+        {
+            if (safe != nullptr && result == 1)
+                setSignature (w->getTextEditorContents ("num").getIntValue(), w->getTextEditorContents ("den").getIntValue());
+        }), true);
+    }
+
+    void setSignature (int num, int den)
+    {
+        if (den != 2 && den != 4 && den != 8 && den != 16) { den = 4; }
+        num = jlimit (1, 32, num);
+        engine.sigNum = num;
+        engine.sigDen = den;
+        sigBtn.setButtonText (signatureText());
+        markDirty();
+        contentChanged();
+        arrangement.repaintAll();
+    }
+
     void togglePlay()
     {
         if (engine.playing.load()) stopTransport();
@@ -307,6 +359,9 @@ public:
             showRoll (false);
             engine.clearProject();
             engine.bpm = 120.0;
+            engine.sigNum = 4;
+            engine.sigDen = 4;
+            sigBtn.setButtonText (signatureText());
             engine.masterGain = 0.9f;
             bpmLabel.setText ("120.0", dontSendNotification);
             masterSlider.setValue (0.9, dontSendNotification);
@@ -349,6 +404,7 @@ public:
         projectFile = f;
         dirty = false;
         bpmLabel.setText (String (engine.bpm.load(), 1), dontSendNotification);
+        sigBtn.setButtonText (signatureText());
         masterSlider.setValue (engine.masterGain.load(), dontSendNotification);
         updateTitle();
         if (warnings.isNotEmpty())
@@ -548,6 +604,7 @@ public:
         left (countInBtn, 76);
         left (bpmCaption, 34);
         left (bpmLabel, 58);
+        left (sigBtn, 52);
         posLabel.setBounds (bar.removeFromLeft (jmin (240, bar.getWidth())));
 
         if (rollVisible)
@@ -623,7 +680,7 @@ private:
 
         const double pos = engine.positionBeats.load();
         const double secs = jmax (0.0, pos) * 60.0 / engine.bpm.load();
-        posLabel.setText (ui::formatBarBeat (pos) + "   " + String ((int) (secs / 60.0)) + ":" + String (secs - std::floor (secs / 60.0) * 60.0, 1).paddedLeft ('0', 4),
+        posLabel.setText (ui::formatBarBeat (pos, engine.beatsPerBar(), engine.beatUnit()) + "   " + String ((int) (secs / 60.0)) + ":" + String (secs - std::floor (secs / 60.0) * 60.0, 1).paddedLeft ('0', 4),
                           dontSendNotification);
 
         const bool rec = engine.recording.load();
@@ -639,7 +696,7 @@ private:
     ApplicationProperties& props;
     TooltipWindow tooltipWindow { this, 500 };
 
-    TextButton fileBtn, rewindBtn, playBtn, stopBtn, recBtn, metroBtn, countInBtn;
+    TextButton fileBtn, rewindBtn, playBtn, stopBtn, recBtn, metroBtn, countInBtn, sigBtn;
     TextButton addAudioBtn, addInstrBtn, settingsBtn, pluginsBtn, exportBtn;
     Label bpmCaption, bpmLabel, posLabel;
     Slider masterSlider;

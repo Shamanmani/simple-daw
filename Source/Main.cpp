@@ -11,7 +11,7 @@ public:
         main->onTitleChanged = [this] (const String& t) { setName (t); };
         setContentOwned (main, true);
         setResizable (true, true);
-        setResizeLimits (1180, 560, 4000, 3000);
+        setResizeLimits (1320, 560, 4000, 3000);
         centreWithSize (1400, 860);
         setVisible (true);
         main->grabKeyboardFocus();

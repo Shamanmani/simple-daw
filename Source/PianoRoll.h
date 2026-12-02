@@ -32,6 +32,8 @@ public:
     void updatePlayhead();
     void quantizeSelected();
     void deleteSelected();
+    void copyNotes (bool cut);
+    void pasteNotes();
     void setZoom (double factor, int anchorX);
     void resized() override;
     void paint (Graphics& g) override;
@@ -99,18 +101,20 @@ private:
             const double ppb = owner.ppb;
             g.setFont (11.0f);
             const double first = scrollX / ppb, last = (scrollX + getWidth()) / ppb;
-            for (int b = (int) std::floor (first); b <= (int) std::ceil (last); ++b)
+            const double barLen = owner.engine.beatsPerBar();
+            const double unit = owner.engine.beatUnit();
+            for (double b = std::floor (first / unit) * unit; b <= last + unit; b += unit)
             {
                 const int x = roundToInt (b * ppb) - scrollX;
                 const double abs = clip->startBeat + b;
-                const bool bar = std::fmod (abs, 4.0) < 0.0001;
-                if (! bar && ppb < 24.0) continue;
+                const bool bar = std::fmod (abs + 1.0e-6, barLen) < 1.0e-4;
+                if (! bar && ppb * unit < 24.0) continue;
                 g.setColour (ui::kDimText);
                 g.fillRect (x, getHeight() - (bar ? 10 : 5), 1, bar ? 10 : 5);
                 if (bar)
                 {
                     g.setColour (ui::kText);
-                    g.drawText (String ((int) (abs / 4.0) + 1), x + 3, 1, 40, 12, Justification::centredLeft);
+                    g.drawText (String ((int) std::floor ((abs + 1.0e-6) / barLen) + 1), x + 3, 1, 40, 12, Justification::centredLeft);
                 }
             }
         }
@@ -154,8 +158,8 @@ private:
             {
                 if (b < 0) continue;
                 const double abs = clip->startBeat + b;
-                const bool bar = std::fmod (abs, 4.0) < 0.0001;
-                const bool beat = std::fmod (abs, 1.0) < 0.0001;
+                const bool bar = std::fmod (abs + 1.0e-6, owner.engine.beatsPerBar()) < 1.0e-4;
+                const bool beat = std::fmod (abs + 1.0e-6, owner.engine.beatUnit()) < 1.0e-4;
                 g.setColour (Colours::white.withAlpha (bar ? 0.18f : beat ? 0.09f : 0.04f));
                 g.fillRect (roundToInt (b * ppb), cb.getY(), 1, cb.getHeight());
             }
@@ -378,6 +382,9 @@ private:
                 repaint();
                 return true;
             }
+            if (k == KeyPress ('c', ModifierKeys::ctrlModifier, 0)) { owner.copyNotes (false); return true; }
+            if (k == KeyPress ('x', ModifierKeys::ctrlModifier, 0)) { owner.copyNotes (true); return true; }
+            if (k == KeyPress ('v', ModifierKeys::ctrlModifier, 0)) { owner.pasteNotes(); return true; }
             const bool up = k.getKeyCode() == KeyPress::upKey, down = k.getKeyCode() == KeyPress::downKey;
             const bool left = k.getKeyCode() == KeyPress::leftKey, right = k.getKeyCode() == KeyPress::rightKey;
             if ((up || down || left || right) && ! owner.selected.empty())
@@ -452,7 +459,8 @@ inline PianoRoll::PianoRoll (Engine& e, ui::Host& h) : engine (e), host (h)
     snapBox.onChange = [this]
     {
         static const double values[] = { 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0 };
-        snapBeats = values[jlimit (0, 6, snapBox.getSelectedId() - 1)];
+        const int idx = jlimit (0, 6, snapBox.getSelectedId() - 1);
+        snapBeats = idx == 0 ? engine.beatsPerBar() : values[idx];
         grid.repaint();
     };
 
@@ -505,7 +513,7 @@ inline void PianoRoll::setClip (int newTrackId, int newClipId)
     if (auto* clip = getClip())
     {
         if (auto* t = engine.findTrack (trackId))
-            titleLabel.setText ("Piano roll  -  " + t->name + "  -  bar " + String ((int) (clip->startBeat / 4.0) + 1), dontSendNotification);
+            titleLabel.setText ("Piano roll  -  " + t->name + "  -  bar " + String ((int) std::floor (clip->startBeat / engine.beatsPerBar() + 1.0e-6) + 1), dontSendNotification);
         updateGridSize();
         if (! sameClip)
         {
@@ -535,7 +543,7 @@ inline void PianoRoll::refresh()
 inline void PianoRoll::updateGridSize()
 {
     auto* clip = getClip();
-    const double len = clip != nullptr ? clip->lengthBeats : 4.0;
+    const double len = clip != nullptr ? clip->lengthBeats : engine.beatsPerBar();
     grid.setSize (jmax (gridVP.getMaximumVisibleWidth(), (int) ((len + 8.0) * ppb)), 128 * kRowH);
 }
 
@@ -566,6 +574,54 @@ inline void PianoRoll::deleteSelected()
                            clip->notes.end());
     }
     selected.clear();
+    host.markDirty();
+    host.contentChanged();
+    grid.repaint();
+}
+
+inline void PianoRoll::copyNotes (bool cut)
+{
+    auto* clip = getClip();
+    if (clip == nullptr || selected.empty()) return;
+    auto& cb = ui::clipboard();
+    cb.notes.clear();
+    double first = 1.0e9;
+    for (auto& n : clip->notes)
+        if (selected.count (n.id)) { cb.notes.push_back (n); first = jmin (first, n.start); }
+    if (cb.notes.empty()) return;
+    for (auto& n : cb.notes) n.start -= first;
+    if (cut) deleteSelected();
+}
+
+inline void PianoRoll::pasteNotes()
+{
+    auto* clip = getClip();
+    auto& cb = ui::clipboard();
+    if (clip == nullptr || cb.notes.empty()) return;
+
+    // paste at the playhead when it is inside this clip, otherwise at the start of the clip
+    const double head = engine.positionBeats.load() - clip->startBeat;
+    double at = (head >= 0.0 && head < clip->lengthBeats) ? head : 0.0;
+    if (snapBeats > 0.0) at = ui::snapTo (at, snapBeats);
+
+    std::vector<int> newIds;
+    {
+        const ScopedLock sl (engine.lock);
+        double maxEnd = clip->lengthBeats;
+        for (auto n : cb.notes)
+        {
+            n.id = engine.nextId();
+            n.start += at;
+            maxEnd = jmax (maxEnd, n.start + n.length);
+            newIds.push_back (n.id);
+            clip->notes.push_back (n);
+        }
+        const double barLen = engine.beatsPerBar();
+        clip->lengthBeats = std::ceil (maxEnd / barLen - 1.0e-9) * barLen;
+    }
+    selected.clear();
+    for (int id : newIds) selected.insert (id);
+    updateGridSize();
     host.markDirty();
     host.contentChanged();
     grid.repaint();

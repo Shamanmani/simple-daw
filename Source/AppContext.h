@@ -52,11 +52,30 @@ namespace ui
         return grid > 0.0 ? std::round (v / grid) * grid : v;
     }
 
-    inline String formatBarBeat (double beats)
+    // beatsPerBar and beatUnit are in quarter notes (see Engine::beatsPerBar / beatUnit).
+    inline String formatBarBeat (double beats, double beatsPerBar, double beatUnit)
     {
         const double b = jmax (0.0, beats);
-        const int bar = (int) std::floor (b / 4.0) + 1;
-        const double inBar = b - std::floor (b / 4.0) * 4.0;
-        return "Bar " + String (bar) + "  Beat " + String (inBar + 1.0, 2);
+        const double barStart = std::floor (b / beatsPerBar) * beatsPerBar;
+        const int bar = (int) std::floor (b / beatsPerBar) + 1;
+        return "Bar " + String (bar) + "  Beat " + String ((b - barStart) / beatUnit + 1.0, 2);
+    }
+
+    // Copy / paste storage shared by the arrangement and the piano roll.
+    struct Clipboard
+    {
+        enum class Kind { None, MidiClip, AudioClip };
+        Kind kind = Kind::None;
+        MidiClip midi;
+        AudioClip audio;
+        int sourceTrackId = 0;
+
+        std::vector<Note> notes;       // from the piano roll; start is relative to the earliest note
+    };
+
+    inline Clipboard& clipboard()
+    {
+        static Clipboard c;
+        return c;
     }
 }
