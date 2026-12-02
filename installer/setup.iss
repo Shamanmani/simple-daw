@@ -40,3 +40,11 @@ Root: HKA; Subkey: "Software\Classes\SimpleDAW.Project\shell\open\command"; Valu
 
 [Run]
 Filename: "{app}\Simple DAW.exe"; Description: "Start Simple DAW"; Flags: nowait postinstall skipifsilent
+; In-app update: the app starts this installer silently with /RELAUNCH=1 and expects to be reopened.
+Filename: "{app}\Simple DAW.exe"; Flags: nowait; Check: ShouldRelaunch
+
+[Code]
+function ShouldRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

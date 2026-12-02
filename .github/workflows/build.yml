@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Configure
-        run: cmake -S . -B build -A x64
+        run: cmake -S . -B build -A x64 -DSDAW_BUILD_ID=${{ github.sha }}
 
       - name: Build
         run: cmake --build build --config Release --parallel
@@ -47,4 +47,5 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
           name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Latest build' }}
           prerelease: true
+          body: "commit: ${{ github.sha }}"
           files: dist/SimpleDAW-Setup.exe

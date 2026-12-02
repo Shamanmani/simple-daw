@@ -17,6 +17,8 @@ else()
     FetchContent_MakeAvailable(JUCE)
 endif()
 
+set(SDAW_BUILD_ID "dev" CACHE STRING "Commit id baked into the app, used by the update check")
+
 juce_add_gui_app(SimpleDAW
     PRODUCT_NAME "Simple DAW"
     COMPANY_NAME "Naaman"
@@ -34,6 +36,7 @@ target_compile_definitions(SimpleDAW PRIVATE
     JUCE_PLUGINHOST_AU=0
     JUCE_PLUGINHOST_LADSPA=0
     JUCE_MODAL_LOOPS_PERMITTED=1
+    SDAW_BUILD_ID="${SDAW_BUILD_ID}"
     JUCE_APPLICATION_NAME_STRING="Simple DAW"
     JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}")
 

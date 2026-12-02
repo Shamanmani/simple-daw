@@ -2,6 +2,7 @@
 #include "AppContext.h"
 #include "Timeline.h"
 #include "PianoRoll.h"
+#include "Updater.h"
 
 // ---------------------------------------------------------------------------
 class PluginEditorWindow : public DocumentWindow
@@ -139,6 +140,7 @@ public:
             if (safe == nullptr) return;
             safe->grabKeyboardFocus();
             if (safe->engine.knownPlugins.getNumTypes() == 0) safe->scanForPlugins();
+            if (safe != nullptr) safe->checkForUpdates (false);
         });
     }
 
@@ -340,6 +342,8 @@ public:
         m.addItem (2, "Open project...");
         m.addItem (3, "Save project");
         m.addItem (4, "Save project as...");
+        m.addSeparator();
+        m.addItem (5, "Check for updates...");
         m.showMenuAsync (PopupMenu::Options().withTargetComponent (&fileBtn), [this, safe = SafePointer<MainComponent> (this)] (int r)
         {
             if (safe == nullptr) return;
@@ -347,6 +351,7 @@ public:
             else if (r == 2) openProject();
             else if (r == 3) saveProject();
             else if (r == 4) saveProjectAs();
+            else if (r == 5) checkForUpdates (true);
         });
     }
 
@@ -454,6 +459,91 @@ public:
             if (r == 0) saveProject ([proceed] (bool ok) { if (ok) proceed(); });
             else if (r == 1) proceed();
         });
+    }
+
+    // ---- updates --------------------------------------------------------------------
+    void checkForUpdates (bool manual)
+    {
+        if (updateCheckRunning) return;
+        if (updater::isDevBuild())
+        {
+            if (manual)
+                AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Updates",
+                                                  "This is a development build, so it cannot update itself.");
+            return;
+        }
+        updateCheckRunning = true;
+        SafePointer<MainComponent> safe (this);
+        Thread::launch ([safe, manual]
+        {
+            const auto info = updater::fetchLatest();
+            MessageManager::callAsync ([safe, manual, info]
+            {
+                if (safe == nullptr) return;
+                safe->updateCheckRunning = false;
+                safe->handleUpdateInfo (info, manual);
+            });
+        });
+    }
+
+    void handleUpdateInfo (const updater::Info& info, bool manual)
+    {
+        if (! info.ok)
+        {
+            if (manual)
+                AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Updates", info.error);
+            return;
+        }
+        if (! updater::isNewer (info))
+        {
+            if (manual)
+                AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Updates", "You already have the latest version.");
+            return;
+        }
+        SafePointer<MainComponent> safe (this);
+        AlertWindow::showAsync (MessageBoxOptions().withIconType (MessageBoxIconType::QuestionIcon)
+                                    .withTitle ("Update available")
+                                    .withMessage ("A new version of Simple DAW is available.\nUpdate now? The program will close and reopen by itself.")
+                                    .withButton ("Update now").withButton ("Later"),
+                                [safe, info] (int r)
+        {
+            if (safe == nullptr || r != 0) return;
+            safe->confirmDiscard ([safe, info] { if (safe != nullptr) safe->runUpdate (info); });
+        });
+    }
+
+    void runUpdate (const updater::Info& info)
+    {
+        struct Job : ThreadWithProgressWindow
+        {
+            Job (String u, File d) : ThreadWithProgressWindow ("Downloading update...", true, true), url (std::move (u)), dest (std::move (d)) {}
+            void run() override
+            {
+                ok = updater::download (url, dest, [this] (double p) { setProgress (p); return ! threadShouldExit(); }, error);
+            }
+            String url;
+            File dest;
+            bool ok = false;
+            String error;
+        };
+
+        const auto installer = File::getSpecialLocation (File::tempDirectory).getChildFile ("SimpleDAW-Setup.exe");
+        Job job (info.downloadUrl, installer);
+        job.runThread();
+        if (! job.ok)
+        {
+            if (job.error != "Cancelled.")
+                AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Update", job.error);
+            return;
+        }
+
+        stopTransport();
+        if (! installer.startAsProcess ("/SILENT /RELAUNCH=1"))
+        {
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Update", "Could not start the installer:\n" + installer.getFullPathName());
+            return;
+        }
+        JUCEApplication::getInstance()->quit();
     }
 
     void requestQuit()
@@ -710,6 +800,7 @@ private:
     bool rollVisible = false;
     int pianoHeight = 320;
     int tick = 0;
+    bool updateCheckRunning = false;
     File projectFile;
     OwnedArray<PluginEditorWindow> editors;
     std::unique_ptr<FileChooser> chooser;
