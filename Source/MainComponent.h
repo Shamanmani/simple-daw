@@ -38,6 +38,7 @@ private:
 // ---------------------------------------------------------------------------
 class MainComponent : public Component,
                       public ui::Host,
+                      public FileDragAndDropTarget,
                       private Timer,
                       private ChangeListener
 {
@@ -375,6 +376,7 @@ public:
         m.addItem (3, "Save project");
         m.addItem (4, "Save project as...");
         m.addSeparator();
+        m.addItem (10, "Import audio file...");
         m.addSeparator();
         m.addItem (6, "Copy project for Claude");
         m.addItem (7, "Copy selected section for Claude", engine.hasLoopRange());
@@ -385,6 +387,7 @@ public:
         m.showMenuAsync (PopupMenu::Options().withTargetComponent (&fileBtn), [this, safe = SafePointer<MainComponent> (this)] (int r)
         {
             if (safe == nullptr) return;
+            if (r == 10) { importAudio(); return; }
             if (r == 6 || r == 7) { copyForClaude (r == 7); return; }
             if (r == 8) { applyFromClaude(); return; }
             if (r == 9) { undoClaude(); return; }
@@ -394,6 +397,98 @@ public:
             else if (r == 4) saveProjectAs();
             else if (r == 5) checkForUpdates (true);
         });
+    }
+
+    // ---- importing audio files ---------------------------------------------------------
+    static bool isAudioFile (const File& f)
+    {
+        return f.hasFileExtension ("wav;aif;aiff;flac;mp3;ogg;wma");
+    }
+
+    bool isInterestedInFileDrag (const StringArray& files) override
+    {
+        for (auto& f : files) if (isAudioFile (File (f))) return true;
+        return false;
+    }
+
+    void filesDropped (const StringArray& files, int, int) override
+    {
+        for (auto& f : files)
+            if (isAudioFile (File (f))) { importAudioFile (File (f)); return; }
+    }
+
+    void importAudio()
+    {
+        if (! importDir.isDirectory()) importDir = File::getSpecialLocation (File::userMusicDirectory);
+        chooser = std::make_unique<FileChooser> ("Import audio file", importDir, "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg;*.wma");
+        chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                              [this, safe = SafePointer<MainComponent> (this)] (const FileChooser& fc)
+        {
+            if (safe == nullptr) return;
+            auto f = fc.getResult();
+            if (f.existsAsFile())
+            {
+                importDir = f.getParentDirectory();
+                importAudioFile (f);
+            }
+        });
+    }
+
+    // Puts the file on the selected audio track (or the first one) at the playhead.
+    void importAudioFile (const File& f)
+    {
+        AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> reader (fm.createReaderFor (f));
+        if (reader == nullptr || reader->lengthInSamples <= 0 || reader->numChannels == 0)
+        {
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Import audio",
+                                              "Could not read this file as audio:\n" + f.getFullPathName());
+            return;
+        }
+        if (reader->lengthInSamples > (int64) (reader->sampleRate * 60.0 * 30.0))
+        {
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Import audio", "This file is longer than 30 minutes.");
+            return;
+        }
+
+        Track* target = engine.findTrack (selection.trackId);
+        if (target == nullptr || target->type != Track::Type::Audio)
+        {
+            target = nullptr;
+            for (auto& t : engine.tracks) if (t->type == Track::Type::Audio) { target = t.get(); break; }
+        }
+        if (target == nullptr)
+        {
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Import audio",
+                                              "There is no audio track yet. Add an audio track first, then import the file.");
+            return;
+        }
+
+        const int len = (int) reader->lengthInSamples;
+        AudioClip c;
+        c.id = engine.nextId();
+        c.name = f.getFileNameWithoutExtension();
+        c.startBeat = jmax (0.0, engine.positionBeats.load());
+        c.sampleRate = reader->sampleRate;
+        c.data = std::make_shared<AudioBuffer<float>> (jmin (2, (int) reader->numChannels), len);
+        reader->read (c.data.get(), 0, len, 0, true, true);
+        c.offsetSamples = 0;
+        c.lengthSamples = len;
+        c.buildPeaks();
+
+        ui::Selection s;
+        s.trackId = target->id;
+        s.clipId = c.id;
+        s.isMidi = false;
+        {
+            const ScopedLock sl (engine.lock);
+            target->audioClips.push_back (std::move (c));
+        }
+        selectClip (s);
+        markDirty();
+        contentChanged();
+        arrangement.repaintLanes();
     }
 
     // ---- talking to Claude (copy / paste, no network) ------------------------------
@@ -1075,6 +1170,7 @@ private:
     } tapBtn;
     std::vector<double> tapTimes;
     claudelink::Snapshot claudeUndo;
+    File importDir;
     bool followClock = false;
     uint32 lastLearnedStamp = 0;
     TextButton addAudioBtn, addInstrBtn, settingsBtn, pluginsBtn, exportBtn;
