@@ -3,6 +3,7 @@
 #include "Timeline.h"
 #include "PianoRoll.h"
 #include "Updater.h"
+#include "ClaudeLink.h"
 
 // ---------------------------------------------------------------------------
 class PluginEditorWindow : public DocumentWindow
@@ -374,16 +375,99 @@ public:
         m.addItem (3, "Save project");
         m.addItem (4, "Save project as...");
         m.addSeparator();
+        m.addSeparator();
+        m.addItem (6, "Copy project for Claude");
+        m.addItem (7, "Copy selected section for Claude", engine.hasLoopRange());
+        m.addItem (8, "Apply changes from Claude (clipboard)...");
+        m.addItem (9, "Undo Claude's changes", claudeUndo.valid);
+        m.addSeparator();
         m.addItem (5, "Check for updates...");
         m.showMenuAsync (PopupMenu::Options().withTargetComponent (&fileBtn), [this, safe = SafePointer<MainComponent> (this)] (int r)
         {
             if (safe == nullptr) return;
+            if (r == 6 || r == 7) { copyForClaude (r == 7); return; }
+            if (r == 8) { applyFromClaude(); return; }
+            if (r == 9) { undoClaude(); return; }
             if (r == 1) newProject();
             else if (r == 2) openProject();
             else if (r == 3) saveProject();
             else if (r == 4) saveProjectAs();
             else if (r == 5) checkForUpdates (true);
         });
+    }
+
+    // ---- talking to Claude (copy / paste, no network) ------------------------------
+    void copyForClaude (bool sectionOnly)
+    {
+        SystemClipboard::copyTextToClipboard (claudelink::exportProject (engine, sectionOnly));
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Copied for Claude",
+            "A description of the project was copied.\n\nPaste it into your chat with Claude (Ctrl+V) and say what you want changed. "
+            "When Claude answers with a block of edits, copy that block and choose File > Apply changes from Claude.");
+    }
+
+    void applyFromClaude()
+    {
+        Array<var> ops;
+        StringArray lines;
+        String error;
+        if (! claudelink::prepare (engine, SystemClipboard::getTextFromClipboard(), ops, lines, error))
+        {
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Changes from Claude", error);
+            return;
+        }
+        String list;
+        for (int i = 0; i < jmin (14, lines.size()); ++i) list += "- " + lines[i] + "\n";
+        if (lines.size() > 14) list += "... and " + String (lines.size() - 14) + " more\n";
+
+        SafePointer<MainComponent> safe (this);
+        AlertWindow::showAsync (MessageBoxOptions().withIconType (MessageBoxIconType::QuestionIcon)
+                                    .withTitle ("Apply changes from Claude?")
+                                    .withMessage (String (ops.size()) + " change(s):\n\n" + list
+                                                  + "\nYou can undo them with File > Undo Claude's changes.")
+                                    .withButton ("Apply").withButton ("Cancel"),
+                                [safe, ops] (int r)
+        {
+            if (safe == nullptr || r != 1) return;      // first button = 1, Cancel = 0
+            MessageManager::callAsync ([safe, ops] { if (safe != nullptr) safe->doApplyFromClaude (ops); });
+        });
+    }
+
+    void doApplyFromClaude (const Array<var>& ops)
+    {
+        stopTransport();
+        selection = {};
+        showRoll (false);
+        claudeUndo = claudelink::takeSnapshot (engine);
+        const auto res = claudelink::apply (engine, ops);
+        syncAfterClaude();
+
+        String msg = String (res.applied) + " change(s) applied.";
+        if (res.problems.size() > 0)
+            msg += "\n\nNot applied:\n- " + res.problems.joinIntoString ("\n- ");
+        AlertWindow::showMessageBoxAsync (res.problems.size() > 0 ? MessageBoxIconType::WarningIcon : MessageBoxIconType::InfoIcon,
+                                          "Changes from Claude", msg);
+    }
+
+    void undoClaude()
+    {
+        if (! claudeUndo.valid) return;
+        stopTransport();
+        selection = {};
+        showRoll (false);
+        claudelink::restoreSnapshot (engine, claudeUndo);
+        claudeUndo = {};
+        syncAfterClaude();
+    }
+
+    void syncAfterClaude()
+    {
+        bpmLabel.setText (String (engine.bpm.load(), 1), dontSendNotification);
+        sigBtn.setButtonText (signatureText());
+        markDirty();
+        contentChanged();
+        engine.sendChangeMessage();
+        arrangement.repaintLanes();
+        repaint();
     }
 
     void newProject()
@@ -990,6 +1074,7 @@ private:
         std::function<void()> onRightClick;
     } tapBtn;
     std::vector<double> tapTimes;
+    claudelink::Snapshot claudeUndo;
     bool followClock = false;
     uint32 lastLearnedStamp = 0;
     TextButton addAudioBtn, addInstrBtn, settingsBtn, pluginsBtn, exportBtn;
