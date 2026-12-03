@@ -246,6 +246,19 @@ namespace claudelink
         return jmax (bar, std::ceil (beats / bar - 1.0e-9) * bar);
     }
 
+    // Audio clips can share one buffer (after split / copy). Before changing samples, give the clip its own copy
+    // of just the part it uses, so other clips and the undo snapshot keep the original sound.
+    inline void detachAudio (AudioClip& c)
+    {
+        const int total = jmax (0, jmin (c.lengthSamples, c.data->getNumSamples() - c.offsetSamples));
+        auto nb = std::make_shared<AudioBuffer<float>> (c.data->getNumChannels(), total);
+        for (int ch = 0; ch < nb->getNumChannels(); ++ch)
+            nb->copyFrom (ch, 0, *c.data, ch, c.offsetSamples, total);
+        c.data = nb;
+        c.offsetSamples = 0;
+        c.lengthSamples = total;
+    }
+
     inline bool prepare (Engine& engine, const String& text, Array<var>& ops, StringArray& lines, String& error)
     {
         const int a = text.indexOfChar ('{'), b = text.lastIndexOfChar ('}');
@@ -264,7 +277,8 @@ namespace claudelink
         }
 
         const StringArray known { "setTempo", "setTimeSignature", "setTrack", "addMidiClip", "replaceMidiClip",
-                                  "moveClip", "duplicateClip", "deleteClip", "trimClip", "splitClip" };
+                                  "moveClip", "duplicateClip", "deleteClip", "trimClip", "splitClip",
+                                  "audioGain", "audioFade", "audioNormalize", "audioReverse" };
         for (auto& o : *arr)
         {
             const String op = o.getProperty ("op", var()).toString();
@@ -282,6 +296,12 @@ namespace claudelink
             else if (op == "deleteClip")         lines.add ("Delete clip #" + String (cid) + " on " + trackLabel (engine, tid));
             else if (op == "trimClip")           lines.add ("Trim clip #" + String (cid) + " on " + trackLabel (engine, tid));
             else if (op == "splitClip")          lines.add ("Split clip #" + String (cid) + " at beat " + num (prop (o, "at", 0)));
+            else if (op == "audioGain")          lines.add ("Audio clip #" + String (cid) + ": gain " + num (prop (o, "gainDb", 0)) + " dB"
+                                                            + (o.hasProperty ("from") || o.hasProperty ("to") ? " (part of the clip)" : ""));
+            else if (op == "audioFade")          lines.add ("Audio clip #" + String (cid) + ": fade in " + num (prop (o, "fadeInBeats", 0))
+                                                            + " / fade out " + num (prop (o, "fadeOutBeats", 0)) + " beats");
+            else if (op == "audioNormalize")     lines.add ("Audio clip #" + String (cid) + ": normalize to " + num (prop (o, "peakDb", -1)) + " dB peak");
+            else if (op == "audioReverse")       lines.add ("Audio clip #" + String (cid) + ": reverse");
         }
         if (ops.isEmpty()) { error = "There are no edits in the clipboard that this version understands."; return false; }
         return true;
@@ -356,6 +376,51 @@ namespace claudelink
         }
 
         const double bpm = engine.bpm.load();
+
+        if (op == "audioGain" || op == "audioFade" || op == "audioNormalize" || op == "audioReverse")
+        {
+            auto* c = findAudio (*t, cid);
+            if (c == nullptr || c->data == nullptr) { why = "no such audio clip"; return false; }
+            detachAudio (*c);
+            auto& buf = *c->data;
+            const int total = buf.getNumSamples();
+            const double spb = c->sampleRate * 60.0 / bpm;
+
+            // optional part of the clip, in absolute beats
+            const int s0 = jlimit (0, total, o.hasProperty ("from") ? (int) std::lround ((prop (o, "from", 0) - c->startBeat) * spb) : 0);
+            const int s1 = jlimit (s0, total, o.hasProperty ("to") ? (int) std::lround ((prop (o, "to", 0) - c->startBeat) * spb) : total);
+            if (s1 - s0 < 2) { why = "nothing to change in that range"; return true; }
+
+            if (op == "audioGain")
+            {
+                const double db = jlimit (-100.0, 24.0, prop (o, "gainDb", 0.0));
+                const float g = db <= -80.0 ? 0.0f : (float) Decibels::decibelsToGain (db);
+                for (int ch = 0; ch < buf.getNumChannels(); ++ch) buf.applyGain (ch, s0, s1 - s0, g);
+            }
+            else if (op == "audioFade")
+            {
+                const int fi = jlimit (0, total, (int) std::lround (jmax (0.0, prop (o, "fadeInBeats", 0.0)) * spb));
+                const int fo = jlimit (0, total, (int) std::lround (jmax (0.0, prop (o, "fadeOutBeats", 0.0)) * spb));
+                for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                {
+                    if (fi > 0) buf.applyGainRamp (ch, 0, fi, 0.0f, 1.0f);
+                    if (fo > 0) buf.applyGainRamp (ch, total - fo, fo, 1.0f, 0.0f);
+                }
+            }
+            else if (op == "audioNormalize")
+            {
+                const float peak = buf.getMagnitude (0, total);
+                if (peak < 1.0e-5f) { why = "the clip is silent"; return false; }
+                const float g = (float) Decibels::decibelsToGain (jlimit (-60.0, 0.0, prop (o, "peakDb", -1.0))) / peak;
+                buf.applyGain (g);
+            }
+            else   // audioReverse
+            {
+                for (int ch = 0; ch < buf.getNumChannels(); ++ch) buf.reverse (ch, s0, s1 - s0);
+            }
+            c->buildPeaks();
+            return true;
+        }
 
         if (op == "deleteClip")
         {

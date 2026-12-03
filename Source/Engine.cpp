@@ -1005,8 +1005,10 @@ bool Engine::saveProject (const File& file, String& error)
             audioDir.createDirectory();
             const String fname = "clip_" + String (c.id) + ".wav";
             const File wavFile = audioDir.getChildFile (fname);
-            if (! wavFile.existsAsFile())
+            // Always rewrite: clip ids are renumbered on load and clips can be edited, so an old file with the
+            // same name may hold different sound.
             {
+                wavFile.deleteFile();
                 std::unique_ptr<FileOutputStream> stream (wavFile.createOutputStream());
                 WavAudioFormat wav;
                 std::unique_ptr<AudioFormatWriter> w;
