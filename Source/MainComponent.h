@@ -4,6 +4,7 @@
 #include "PianoRoll.h"
 #include "Updater.h"
 #include "ClaudeLink.h"
+#include "MidiImport.h"
 
 // ---------------------------------------------------------------------------
 class PluginEditorWindow : public DocumentWindow
@@ -377,6 +378,7 @@ public:
         m.addItem (4, "Save project as...");
         m.addSeparator();
         m.addItem (10, "Import audio file...");
+        m.addItem (11, "Import MIDI file(s)...");
         m.addSeparator();
         m.addItem (6, "Copy project for Claude");
         m.addItem (7, "Copy selected section for Claude", engine.hasLoopRange());
@@ -388,6 +390,7 @@ public:
         {
             if (safe == nullptr) return;
             if (r == 10) { importAudio(); return; }
+            if (r == 11) { importMidi(); return; }
             if (r == 6 || r == 7) { copyForClaude (r == 7); return; }
             if (r == 8) { applyFromClaude(); return; }
             if (r == 9) { undoClaude(); return; }
@@ -405,16 +408,125 @@ public:
         return f.hasFileExtension ("wav;aif;aiff;flac;mp3;ogg;wma");
     }
 
+    static bool isMidiFile (const File& f)
+    {
+        return f.hasFileExtension ("mid;midi");
+    }
+
     bool isInterestedInFileDrag (const StringArray& files) override
     {
-        for (auto& f : files) if (isAudioFile (File (f))) return true;
+        for (auto& f : files) if (isAudioFile (File (f)) || isMidiFile (File (f))) return true;
         return false;
     }
 
     void filesDropped (const StringArray& files, int, int) override
     {
+        Array<File> midi;
+        for (auto& f : files)
+            if (isMidiFile (File (f))) midi.add (File (f));
+        if (! midi.isEmpty()) { importMidiFiles (midi); return; }
+
         for (auto& f : files)
             if (isAudioFile (File (f))) { importAudioFile (File (f)); return; }
+    }
+
+    // ---- importing MIDI files ----------------------------------------------------------
+    void importMidi()
+    {
+        if (! importDir.isDirectory()) importDir = File::getSpecialLocation (File::userMusicDirectory);
+        chooser = std::make_unique<FileChooser> ("Import MIDI file(s)", importDir, "*.mid;*.midi");
+        chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles
+                                  | FileBrowserComponent::canSelectMultipleItems,
+                              [this, safe = SafePointer<MainComponent> (this)] (const FileChooser& fc)
+        {
+            if (safe == nullptr) return;
+            auto results = fc.getResults();
+            if (results.isEmpty()) return;
+            importDir = results.getReference (0).getParentDirectory();
+            importMidiFiles (results);
+        });
+    }
+
+    // Each file becomes one MIDI clip, placed at the start of the bar the playhead is in. One file goes on the
+    // selected instrument track (or the first one). Several files go on consecutive instrument tracks, so that
+    // the parts of a kit play together; new instrument tracks are added when there are not enough.
+    void importMidiFiles (Array<File> files)
+    {
+        constexpr int maxFilesAtOnce = 16;
+        String problems;
+        if (files.size() > maxFilesAtOnce)
+        {
+            problems += "Only the first " + String (maxFilesAtOnce) + " of " + String (files.size()) + " files were imported.\n";
+            files.removeRange (maxFilesAtOnce, files.size() - maxFilesAtOnce);
+        }
+
+        std::vector<Track*> instruments;
+        for (auto& t : engine.tracks) if (t->type == Track::Type::Instrument) instruments.push_back (t.get());
+
+        size_t next = 0;
+        for (size_t i = 0; i < instruments.size(); ++i)
+            if (instruments[i]->id == selection.trackId) { next = i; break; }
+
+        const double bar = engine.beatsPerBar();
+        const double startBeat = std::floor (jmax (0.0, engine.positionBeats.load()) / bar + 1.0e-9) * bar;
+
+        ui::Selection last;
+        int imported = 0;
+        for (auto& f : files)
+        {
+            midiimport::Parsed p;
+            String err;
+            if (! midiimport::parse (f, p, err))
+            {
+                problems += f.getFileName() + ": " + err + "\n";
+                continue;
+            }
+
+            Track* target = next < instruments.size() ? instruments[next] : nullptr;
+            if (target == nullptr)
+            {
+                target = engine.addTrack (Track::Type::Instrument);
+                instruments.push_back (target);
+            }
+            ++next;
+
+            MidiClip c;
+            c.id = engine.nextId();
+            auto stem = f.getFileNameWithoutExtension();
+            if (stem.length() > 24 && stem.containsChar ('_')) stem = stem.fromLastOccurrenceOf ("_", false, false);
+            c.name = stem;
+            c.startBeat = startBeat;
+            for (auto& pn : p.notes)
+            {
+                Note n;
+                n.id = engine.nextId();
+                n.pitch = pn.pitch;
+                n.start = pn.start;
+                n.length = pn.length;
+                n.velocity = pn.velocity;
+                c.notes.push_back (n);
+            }
+            c.lengthBeats = jmax (bar, std::ceil (p.endBeat / bar - 1.0e-9) * bar);
+
+            last.trackId = target->id;
+            last.clipId = c.id;
+            last.isMidi = true;
+            {
+                const ScopedLock sl (engine.lock);
+                target->midiClips.push_back (std::move (c));
+            }
+            ++imported;
+        }
+
+        if (imported > 0)
+        {
+            if (imported == 1) selectClip (last);
+            markDirty();
+            contentChanged();
+            arrangement.repaintLanes();
+        }
+        if (problems.isNotEmpty())
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Import MIDI", problems.trimEnd());
     }
 
     void importAudio()
